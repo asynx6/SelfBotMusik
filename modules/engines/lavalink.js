@@ -385,13 +385,20 @@ class LavalinkEngine extends BaseEngine {
             );
         }
         if (player.node?.rest?.updatePlayer) {
+            // `paused: false` is mandatory, not cosmetic. Lavalink keeps the
+            // pause flag on the player, and this call only replaces the track:
+            // if the player was paused before (pause button, or a stop/resume
+            // race), EVERY later track loads fine, reports playing, and sends
+            // zero audio frames. Measured cause of 317 "Audio tidak keluar"
+            // stalls across 134 tracks on an otherwise healthy node.
             await player.node.rest.updatePlayer({
                 guildId: this.guildId,
-                data: { track: { encoded } },
+                data: { track: { encoded }, paused: false },
             });
-            player.currentTrack = track;
             player.position = 0;
             player.isPlaying = true;
+            player.paused = false;
+            player.currentTrack = track;
             // Drop anything Poru queued earlier so it cannot replay later.
             if (player.queue) {
                 try {

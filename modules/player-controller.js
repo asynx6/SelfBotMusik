@@ -105,6 +105,10 @@ class PlayerController extends EventEmitter {
         this._stopping = false;
         // Stall watchdog timer: proves audio actually flows (see _startStallWatchdog).
         this._stallTimer = null;
+        // How many times the current track was reloaded after a stall. Reset on
+        // every new track; one reload recovers a transient node hiccup without
+        // silently burning through the queue.
+        this._stallRetries = 0;
         // Guards against two track-switch triggers running at once (see _wireEngineListeners).
         this._switching = false;
     }
@@ -564,7 +568,8 @@ class PlayerController extends EventEmitter {
         this._clearStallWatchdog();
         const startedAt = Date.now();
         const engine = this.currentEngine;
-        this._stallTimer = setInterval(() => {
+        // Async body: a stalled track is reloaded once, which needs await.
+        this._stallTimer = setInterval(async () => {
             // Ignore stale timers from a previous track / engine.
             if (this._stopping || this.currentEngine !== engine) {
                 return this._clearStallWatchdog();
@@ -591,6 +596,21 @@ class PlayerController extends EventEmitter {
             this.currentError = err;
             this._logAudit("track_stalled", err.message);
             this._emitState();
+            // Reload once before giving up on the track. A stalled player is
+            // usually a stale pause flag or a dropped stream on the node; a
+            // fresh updatePlayer with paused:false fixes both without losing
+            // the song the user actually asked for.
+            if (this._stallRetries < 1) {
+                this._stallRetries++;
+                console.log(`[player] stall — reload sekali untuk "${title}"`);
+                try {
+                    await this.playCurrent();
+                    return;
+                } catch (e2) {
+                    console.warn(`[player] reload gagal: ${e2.message}`);
+                }
+            }
+            this._stallRetries = 0;
             this._skipForward(this.queue[this.currentIndex]).catch(() => {});
         }, 1000);
         // Never hold the process open for a timer.
