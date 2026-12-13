@@ -345,6 +345,12 @@ if (VOICE_WATCHDOG_MS > 0) {
     }, VOICE_WATCHDOG_MS).unref();
 }
 
+// How long a configured Lavalink node may take to connect before we give up on
+// it and open the local voice connection instead. The public node needs 5–40 s
+// depending on load; joining locally in that window is what broke the first
+// track after every restart.
+const LAVALINK_JOIN_GRACE_MS = Number(process.env.LAVALINK_JOIN_GRACE_MS ?? 25000);
+
 async function joinVC(guildId, channelId, { lavalinkUp } = {}) {
     if (!guildId || !channelId) {
         throw new Error("guildId and channelId are required to join a voice channel");
@@ -365,11 +371,28 @@ async function joinVC(guildId, channelId, { lavalinkUp } = {}) {
     }
 
     const rt = RuntimeSnapshot();
+    const lavalinkConfigured = !!(rt.lavaHost && rt.lavaPass);
     // Callers that already probed Lavalink can pass the result; otherwise fall
     // back to the live node state instead of trusting the config being present.
-    const hasLavalink = lavalinkUp !== undefined
+    let hasLavalink = lavalinkUp !== undefined
         ? lavalinkUp
-        : (!!(rt.lavaHost && rt.lavaPass) && !!stateMod.State.connected);
+        : (lavalinkConfigured && !!stateMod.State.connected);
+
+    // Boot order problem: the Discord gateway is ready seconds before the
+    // Lavalink node is. Joining through the LOCAL engine inside that window
+    // sends a second VOICE_STATE_UPDATE, which invalidates the voice session
+    // Poru opens a moment later. Lavalink then accepts every track and
+    // transmits nothing — position frozen at 0 until the stall watchdog
+    // reloads it, which is the "first song after restart is silent" report.
+    // Give a configured node a moment to come up before deciding who owns voice.
+    if (lavalinkUp === undefined && lavalinkConfigured && !hasLavalink) {
+        try { await ensurePoru(); } catch { /* node may be unreachable */ }
+        const deadline = Date.now() + LAVALINK_JOIN_GRACE_MS;
+        while (!stateMod.State.connected && Date.now() < deadline) {
+            await new Promise((r) => setTimeout(r, 250));
+        }
+        hasLavalink = !!stateMod.State.connected;
+    }
 
     // Poru (Lavalink) voice connection — OPTIONAL. A missing Lavalink node must
     // not block joining, because local/offline playback uses @discordjs/voice.
@@ -416,7 +439,7 @@ async function joinVC(guildId, channelId, { lavalinkUp } = {}) {
     // never transmits them (position frozen at 0). So the local connection is
     // opened only when Lavalink did NOT actually take ownership of voice —
     // a configured-but-unreachable Lavalink still needs the local path.
-    const needLocalVoice = !hasLavalink || !stateMod.State.connected;
+    const needLocalVoice = !hasLavalink;
     const voiceConn = needLocalVoice ? connectLocalVoice(guildId, channelId) : null;
     if (voiceConn) {
         // Non-blocking readiness check: a handshake that never completes is
@@ -669,8 +692,13 @@ try {
             { limit: 20 }
         ),
         searchOnline: async (query) => {
-            const { tracks } = await playerMod.searchTracksAuto(poru, query, "Autoplay", ["ytmsearch"]);
-            return (tracks || []).map((t) => ({
+            // `all: true` — autoplay needs the whole result pool, not the single
+            // best match. With one result per query the buffer could only ever
+            // hold the seed song's other uploads.
+            const { tracks } = await playerMod.searchTracksAuto(
+                poru, query, "Autoplay", ["ytmsearch"], { all: true }
+            );
+            return (tracks || []).slice(0, 25).map((t) => ({
                 title: t.info?.title || "Unknown",
                 artist: t.info?.author || "",
                 uri: t.info?.uri || "",

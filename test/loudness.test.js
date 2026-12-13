@@ -122,3 +122,34 @@ test("disabled levelling leaves volume untouched", () => {
     svc.setEnabled(false);
     assert.equal(svc.factorFor({ id: 1 }), 1);
 });
+
+test("a downloaded track is measured from disk, without yt-dlp", async () => {
+    // Re-downloading 45 s of audio that is already on disk cost a decoder plus
+    // a network stream on every first play. A local file needs ffmpeg only.
+    const fs = require("node:fs");
+    const os = require("node:os");
+    const path = require("node:path");
+    const { LoudnessService } = require("../modules/loudness");
+
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "loud-"));
+    const file = path.join(dir, "1.webm");
+    fs.writeFileSync(file, "x");
+
+    const spawned = [];
+    const spawnImpl = (bin) => {
+        spawned.push(bin);
+        return fakeChild({ stderr: "    I:         -10.0 LUFS" });
+    };
+    const db = { prepare: () => ({ get: () => ({ loudness_lufs: null }), run: () => {} }) };
+    const svc = new LoudnessService({
+        db,
+        spawnFn: spawnImpl,
+        ffmpegPath: "ffmpeg",
+        ytdlpPath: "yt-dlp",
+        library: { resolveFilePath: () => file },
+    });
+
+    const lufs = await svc.measure({ id: 42, file_path: "1.webm", uri: "https://youtu.be/x" });
+    assert.equal(lufs, -10);
+    assert.deepEqual(spawned, ["ffmpeg"], "only ffmpeg runs for a local file");
+});

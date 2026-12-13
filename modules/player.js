@@ -98,7 +98,9 @@ async function _searchTracks(poru, query, requester, opts = {}) {
 // Tries, in order: the query as-is (URLs pass through), then explicit
 // search prefixes for sources the default search may miss. Returns ALL
 // resolved tracks — playlists return their full track list.
-async function _searchTracksAuto(poru, query, requester, extraSources = []) {
+// `opts.all` also keeps every search result instead of the single best match;
+// autoplay needs the whole pool to choose from (and to reject duplicates).
+async function _searchTracksAuto(poru, query, requester, extraSources = [], opts = {}) {
     const attempts = [];
     if (/^https?:\/\//i.test(query)) {
         attempts.push({ q: query, source: undefined });
@@ -125,7 +127,12 @@ async function _searchTracksAuto(poru, query, requester, extraSources = []) {
                 continue;
             }
             if (res.loadType === "track") return { tracks: [res.tracks[0]], playlistName: null };
-            if (res.loadType === "search") return { tracks: [res.tracks[0]], playlistName: null };
+            if (res.loadType === "search") {
+                return {
+                    tracks: opts.all ? res.tracks : [res.tracks[0]],
+                    playlistName: null,
+                };
+            }
             if (res.loadType === "playlist") {
                 return { tracks: res.tracks, playlistName: res.playlist?.name || null };
             }
@@ -140,8 +147,8 @@ async function searchTracks(poru, query, requester, opts = {}) {
     return retryOnceOnNodeDrop(() => _searchTracks(poru, query, requester, opts));
 }
 
-async function searchTracksAuto(poru, query, requester, extraSources = []) {
-    return retryOnceOnNodeDrop(() => _searchTracksAuto(poru, query, requester, extraSources));
+async function searchTracksAuto(poru, query, requester, extraSources = [], opts = {}) {
+    return retryOnceOnNodeDrop(() => _searchTracksAuto(poru, query, requester, extraSources, opts));
 }
 
 // --- queue-append vs start-fresh logic ---

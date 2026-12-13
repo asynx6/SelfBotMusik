@@ -35,7 +35,8 @@ testDb.exec(`
         created_at     INTEGER NOT NULL,
         downloaded_at  INTEGER,
         play_count     INTEGER NOT NULL DEFAULT 0,
-        last_played_at INTEGER
+        last_played_at INTEGER,
+        encoded        TEXT
     );
     CREATE INDEX IF NOT EXISTS idx_tracks_sha256 ON tracks(sha256);
     CREATE INDEX IF NOT EXISTS idx_tracks_artist ON tracks(artist);
@@ -340,4 +341,44 @@ test("freeDiskBytes reports free space, or null when statfs is unavailable", asy
         assert.equal(typeof free, "number");
         assert.ok(free >= 0, `free space must not be negative, got ${free}`);
     }
+});
+
+test("the encoded track is stored on insert and can be cached later", () => {
+    // Without the blob every play of a library row costs a resolve against the
+    // node — and a rate-limited node answers with HTML, which surfaced as
+    // "tidak ada encoded track" and skipped the song.
+    const withBlob = library.upsertFromLavalink({
+        sourceName: "youtube",
+        identifier: "enc001",
+        title: "Encoded On Insert",
+        encoded: "QAAA-blob-1",
+    });
+    assert.equal(withBlob.encoded, "QAAA-blob-1");
+
+    const withoutBlob = library.upsertFromLavalink({
+        sourceName: "youtube",
+        identifier: "enc002",
+        title: "Encoded Later",
+    });
+    assert.equal(withoutBlob.encoded, null);
+
+    const cached = library.attachEncoded(withoutBlob.id, "QAAA-blob-2");
+    assert.equal(cached.encoded, "QAAA-blob-2");
+    assert.equal(library.getById(withoutBlob.id).encoded, "QAAA-blob-2");
+
+    // Seeing the track again fills in a *missing* blob without touching the row.
+    const refreshed = library.upsertFromLavalink({
+        sourceName: "youtube",
+        identifier: "enc002",
+        title: "Encoded Later",
+        encoded: "QAAA-blob-3",
+    });
+    assert.equal(
+        refreshed.encoded,
+        "QAAA-blob-2",
+        "an existing cached blob is kept — re-searching must not churn it"
+    );
+
+    // Garbage in, nothing written.
+    assert.equal(library.attachEncoded(withoutBlob.id, ""), null);
 });

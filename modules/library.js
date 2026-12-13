@@ -75,8 +75,14 @@ function upsertFromLavalink(info) {
         throw new Error("Invalid lavalink track info: sourceName and identifier required");
     }
     const sourceKey = `${info.sourceName}:${info.identifier}`;
+    const encoded = typeof info.encoded === "string" && info.encoded ? info.encoded : null;
     const existing = findBySourceKey(sourceKey);
-    if (existing) return existing;
+    if (existing) {
+        // A row created before the encoded cache existed gains it the first time
+        // the track is seen again — no extra resolve needed later.
+        if (encoded && !existing.encoded) return attachEncoded(existing.id, encoded);
+        return existing;
+    }
 
     const title = info.title || "Unknown";
     const artist = info.author || null;
@@ -89,8 +95,8 @@ function upsertFromLavalink(info) {
     const insert = db.prepare(`
         INSERT OR IGNORE INTO tracks (
             source_key, source_type, source_name, identifier,
-            title, artist, album, duration_ms, uri, cover_url, created_at
-        ) VALUES (?, 'lavalink', ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            title, artist, album, duration_ms, uri, cover_url, encoded, created_at
+        ) VALUES (?, 'lavalink', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
 
     const res = insert.run(
@@ -103,6 +109,7 @@ function upsertFromLavalink(info) {
         durationMs,
         uri,
         coverUrl,
+        encoded,
         createdAt
     );
 
@@ -110,6 +117,24 @@ function upsertFromLavalink(info) {
         return findBySourceKey(sourceKey);
     }
     return getById(res.lastInsertRowid);
+}
+
+/**
+ * Cache the encoded track the node accepted for this row.
+ *
+ * Encoded tracks are what makes `updatePlayer` possible without a resolve.
+ * Storing one costs a few kB and removes a network round-trip from every later
+ * play of the same song — and removes the failure mode where a rate-limited
+ * node answers with HTML and the track is skipped as "tidak ada encoded track".
+ */
+function attachEncoded(id, encoded) {
+    if (!id || typeof encoded !== "string" || !encoded) return null;
+    try {
+        db.prepare("UPDATE tracks SET encoded = ? WHERE id = ?").run(encoded, id);
+    } catch {
+        return null;
+    }
+    return getById(id);
 }
 
 function list({ query, filter = "all", limit = 50, offset = 0 } = {}) {
@@ -251,6 +276,7 @@ async function freeDiskBytes(dir) {
 
 module.exports = {
     upsertFromLavalink,
+    attachEncoded,
     getById,
     list,
     attachFile,

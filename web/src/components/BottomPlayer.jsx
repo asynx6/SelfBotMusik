@@ -15,6 +15,7 @@ import {
 } from "lucide-react";
 import { usePlayer } from "../context/PlayerContext";
 import { useIsMobile } from "../hooks/useMediaQuery";
+import { useSmoothPosition } from "../hooks/useSmoothPosition";
 import { api } from "../services/api";
 
 function formatTime(ms) {
@@ -39,9 +40,12 @@ export default function BottomPlayer() {
   const { state } = usePlayer();
   const isMobile = useIsMobile();
   const current = state.playing;
+  // Smooth, locally extrapolated position. `state` no longer carries
+  // `position`, so a tick can never re-render the whole page.
+  const position = useSmoothPosition(current, state.paused);
 
   const progressPct = current?.duration
-    ? Math.min(100, (state.position / current.duration) * 100)
+    ? Math.min(100, (position / current.duration) * 100)
     : 0;
 
   const handleTogglePlay = async () => {
@@ -227,7 +231,7 @@ export default function BottomPlayer() {
             </div>
             <div style={{ fontSize: 11, color: "var(--fg-secondary)", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
               {current
-                ? `${current.author} · ${formatTime(state.position)} / ${formatTime(current.duration)}`
+                ? `${current.author} · ${formatTime(position)} / ${formatTime(current.duration)}`
                 : "—"}
             </div>
           </div>
@@ -387,7 +391,7 @@ export default function BottomPlayer() {
         {/* Progress Timeline */}
         <div style={{ display: "flex", alignItems: "center", gap: 10, width: "100%" }}>
           <span style={{ fontSize: 11, color: "var(--fg-muted)", minWidth: 35, textAlign: "right" }}>
-            {formatTime(state.position)}
+            {formatTime(position)}
           </span>
           <div role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(progressPct)} aria-label="Posisi lagu" style={{
             flex: 1,

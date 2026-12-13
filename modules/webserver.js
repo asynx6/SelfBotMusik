@@ -672,8 +672,14 @@ function buildServer(ctx) {
 
             const row = lib.upsertFromLavalink(info);
             // Carry the encoded blob from search so the engine can play the
-            // exact track without a second network resolve.
-            if (t.encoded) row.encoded = t.encoded;
+            // exact track without a second network resolve — and persist it, so
+            // every later play of this row is a local lookup too.
+            if (t.encoded) {
+                row.encoded = t.encoded;
+                if (typeof lib.attachEncoded === "function") {
+                    try { lib.attachEncoded(row.id, t.encoded); } catch { /* best effort */ }
+                }
+            }
             const requester = req.body?.requester || "Web";
             const action = req.body?.action === "queue" ? "queue" : "play";
 

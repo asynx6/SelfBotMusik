@@ -105,6 +105,13 @@ class PlayerController extends EventEmitter {
         this._stopping = false;
         // Stall watchdog timer: proves audio actually flows (see _startStallWatchdog).
         this._stallTimer = null;
+        // Generation counter: a reload starts a new watchdog, and the old
+        // interval must not keep acting on the track it was created for.
+        this._stallGen = 0;
+        // The queue entry the retry budget below belongs to. A reload re-enters
+        // playCurrent() with the SAME entry, so comparing references is what
+        // separates "same track, retrying" from "next track, fresh budget".
+        this._stallTrackRef = null;
         // How many times the current track was reloaded after a stall. Reset on
         // every new track; one reload recovers a transient node hiccup without
         // silently burning through the queue.
@@ -214,10 +221,30 @@ class PlayerController extends EventEmitter {
         if (!this.loudness || !track || typeof this.loudness.measure !== "function") return;
         if (this.loudness.enabled === false) return;
         if (this.loudness.getCached?.(track) !== null) return; // already known
-        Promise.resolve()
-            .then(() => this.loudness.measure(track))
-            .then(() => { /* cached only; never touch the live volume */ })
-            .catch(() => {});
+        // Measuring is not free: an un-downloaded track spawns yt-dlp + ffmpeg
+        // and pulls up to 45 s of audio through them. Starting that in the same
+        // tick as playback put a decoder on the same box right when the user
+        // pressed play, which is felt as a sluggish dashboard. Give playback a
+        // head start, and skip the work entirely if the user moved on.
+        const timer = setTimeout(() => {
+            if (this.queue[this.currentIndex]?.track !== track) return;
+            Promise.resolve()
+                .then(() => this.loudness.measure(track))
+                .then(() => { /* cached only; never touch the live volume */ })
+                .catch(() => {});
+        }, 8000);
+        if (typeof timer.unref === "function") timer.unref();
+    }
+
+    /**
+     * Persist the encoded track the node accepted, so the next play of this row
+     * needs no network resolve. Best effort: a failure here must never affect
+     * playback.
+     */
+    _cacheEncoded(track, encoded) {
+        if (!track?.id || !encoded || track.encoded === encoded) return;
+        track.encoded = encoded;
+        try { this.library?.attachEncoded?.(track.id, encoded); } catch { /* best effort */ }
     }
 
     _recordPlay(track) {
@@ -403,6 +430,13 @@ class PlayerController extends EventEmitter {
         }
 
         const item = this.queue[this.currentIndex];
+        // Fresh retry budget for a new entry. The reload path calls playCurrent()
+        // again with the same entry, so its budget (and the fact it already
+        // spent one reload) survives — which is exactly what we want.
+        if (this._stallTrackRef !== item) {
+            this._stallTrackRef = item;
+            this._stallRetries = 0;
+        }
         const targetType = this._resolveEngineType(item.track);
 
         if (!targetType) {
@@ -441,6 +475,9 @@ class PlayerController extends EventEmitter {
             // A successful play clears the banner. `lastError` stays as the
             // persistent record of the previous failure.
             this.currentError = null;
+            // Cache the blob the node accepted: the next play of this row is a
+            // local lookup instead of a resolve that can fail on a busy node.
+            this._cacheEncoded(item.track, this.currentEngine?.lastResolvedEncoded);
             this._recordPlay(item.track);
             // play() resolving is not proof of audio. Only position moving is.
             this._startStallWatchdog();
@@ -557,23 +594,37 @@ class PlayerController extends EventEmitter {
      *
      * `engine.play()` resolving only means the command was accepted — Lavalink
      * answers "OK" and then transmits nothing when the stream cannot be decoded
-     * (SABR-only format, login-gated client, dead voice UDP). The queue then
-     * reports `playing: true` forever with position 0, which is the "status
-     * bilang nyanyi tapi diem" bug. Position is the only honest signal we have.
+     * (SABR-only format, login-gated client, dead voice UDP). Position is the
+     * only honest signal we have.
+     *
+     * The window must stay comfortably longer than the node's `playerUpdate`
+     * cadence, measured at ~5 s on the public node. At 7 s a track that was
+     * still buffering was indistinguishable from a dead one: the watchdog
+     * reloaded a healthy song, which the listener hears as "awalnya bunyi,
+     * lalu berhenti".
      */
-    static STALL_TIMEOUT_MS = 7000;
+    static STALL_TIMEOUT_MS = 15000;
     static STALL_POSITION_MS = 500;
 
     _startStallWatchdog() {
         this._clearStallWatchdog();
         const startedAt = Date.now();
         const engine = this.currentEngine;
+        // A reload starts a new watchdog; the old interval must not act on the
+        // track it was created for.
+        const gen = ++this._stallGen;
         // Async body: a stalled track is reloaded once, which needs await.
         this._stallTimer = setInterval(async () => {
-            // Ignore stale timers from a previous track / engine.
-            if (this._stopping || this.currentEngine !== engine) {
-                return this._clearStallWatchdog();
+            // Ignore stale timers from a previous track / engine / reload.
+            // Must NOT clear here: `this._stallTimer` already points at the
+            // NEW timer, and clearing it would silently disarm the watchdog
+            // for the track that is actually playing.
+            if (this._stopping || this.currentEngine !== engine || gen !== this._stallGen) {
+                return;
             }
+            // A pause the user asked for is not a stall.
+            if (this.paused) return;
+
             let pos = 0;
             try {
                 pos = engine?.getPositionMs?.() || 0;
@@ -584,6 +635,18 @@ class PlayerController extends EventEmitter {
                 return this._clearStallWatchdog();
             }
             if (Date.now() - startedAt < PlayerController.STALL_TIMEOUT_MS) return;
+
+            // Second opinion straight from the node. Poru's `player.position`
+            // is only as fresh as the last playerUpdate it received, and on a
+            // busy node that lags. Asking the node turns "our cache is empty"
+            // into "the track really is silent" — the difference between a
+            // reload that fixes playback and one that interrupts a good song.
+            let live = null;
+            try { live = await engine?.getLivePositionMs?.(); } catch { live = null; }
+            if (this._stopping || this.currentEngine !== engine || gen !== this._stallGen) return;
+            if (Number.isFinite(live) && live >= PlayerController.STALL_POSITION_MS) {
+                return this._clearStallWatchdog();
+            }
 
             this._clearStallWatchdog();
             const title = this.queue[this.currentIndex]?.track?.title || "Unknown";

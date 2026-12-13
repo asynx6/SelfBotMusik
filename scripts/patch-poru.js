@@ -71,6 +71,23 @@ const PLAYER_NEW = `                if (["loadFailed", "cleanup", "replaced"].in
                     return;
                 }`;
 
+const PLAYER_UNKNOWN_OLD = [
+    "            default: {",
+    "                throw new Error(`An unknown event: ${data}`);",
+    "            }",
+].join("\n");
+// Plugin-specific events (lavalyrics, sponsorblock, lavasearch …) are not part
+// of Poru's switch. Throwing turned every one of them into an
+// `unhandledRejection` in the middle of the track lifecycle, which buried the
+// real error and, on a node that emits them per track, spammed the log.
+const PLAYER_UNKNOWN_NEW = [
+    "            default: {",
+    "                // Ignore events this Poru build does not model.",
+    '                this.poru.emit("debug", `Player -> ${this.guildId}`, `unknown event: ${data?.type || "?"}`);',
+    "                break;",
+    "            }",
+].join("\n");
+
 function patch(target, oldText, newText, label, marker) {
     if (!fs.existsSync(target)) {
         console.warn(`[patch-poru] ${label}: poru not installed yet — skipping`);
@@ -89,6 +106,7 @@ function patch(target, oldText, newText, label, marker) {
 function main() {
     patch(REST_TARGET, REST_OLD, REST_NEW, "content-type check", '.includes("application/json") ? await req.json()');
     patch(PLAYER_TARGET, PLAYER_OLD, PLAYER_NEW, "replaced track-end reason", "// Keep the reason");
+    patch(PLAYER_TARGET, PLAYER_UNKNOWN_OLD, PLAYER_UNKNOWN_NEW, "unknown event throw", "// Ignore events this Poru build does not model.");
 }
 
 if (require.main === module) main();
@@ -98,6 +116,8 @@ module.exports = {
     patch,
     REST_TARGET,
     PLAYER_TARGET,
+    PLAYER_UNKNOWN_NEW,
+    PLAYER_UNKNOWN_OLD,
     REST_OLD,
     REST_NEW,
     PLAYER_OLD,

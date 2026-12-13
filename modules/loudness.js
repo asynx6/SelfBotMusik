@@ -15,6 +15,7 @@
  */
 
 const { spawn } = require("child_process");
+const fs = require("fs");
 const path = require("path");
 
 const TARGET_LUFS = -14;
@@ -154,6 +155,22 @@ class LoudnessService {
     }
 
     async _measureUncached(track) {
+        // A downloaded track is already on disk: measuring it needs ffmpeg only.
+        // The yt-dlp path below downloads up to MEASURE_SECONDS of audio again,
+        // which on a small host is a decoder plus a network stream competing
+        // with playback for no benefit.
+        const localFile = this._localFileFor(track);
+        if (localFile) {
+            const ffmpegBin = this._resolve("ffmpeg") || "ffmpeg";
+            const localLufs = await this._runFilePipeline(ffmpegBin, localFile);
+            if (localLufs !== null) {
+                this._writeColumn(track.id, localLufs);
+                return localLufs;
+            }
+            // Fall through to the remote path: a corrupt file must not leave the
+            // track permanently unmeasured.
+        }
+
         // Metadata-only rows (Spotify & friends) point at a page yt-dlp cannot
         // stream. The same mirror the engine does applies here: search by
         // "artist title" so the measurement uses the audio actually played.
@@ -172,6 +189,54 @@ class LoudnessService {
         if (lufs === null) return null;
         this._writeColumn(track.id, lufs);
         return lufs;
+    }
+
+    /** Absolute path of a downloaded track, or null when it is not local. */
+    _localFileFor(track) {
+        if (!track?.file_path) return null;
+        try {
+            if (this.library && typeof this.library.resolveFilePath === "function") {
+                const abs = this.library.resolveFilePath(track.file_path);
+                if (abs && fs.existsSync(abs)) return abs;
+            }
+        } catch { /* unresolvable path — use the remote source */ }
+        return null;
+    }
+
+    /** Same measurement as `_runPipeline`, straight off a local file. */
+    _runFilePipeline(ffmpeg, filePath) {
+        return new Promise((resolve) => {
+            let settled = false;
+            let stderr = "";
+            const done = (v) => {
+                if (settled) return;
+                settled = true;
+                clearTimeout(timer);
+                try { mx?.kill("SIGKILL"); } catch {}
+                resolve(v);
+            };
+
+            let mx;
+            try {
+                mx = this._spawn(ffmpeg, [
+                    "-hide_banner", "-nostdin",
+                    "-t", String(MEASURE_SECONDS),
+                    "-i", filePath,
+                    "-af", "ebur128=framelog=quiet",
+                    "-f", "null", "-",
+                ], { stdio: ["ignore", "ignore", "pipe"] });
+            } catch {
+                return done(null);
+            }
+
+            const timer = setTimeout(() => done(null), MEASURE_TIMEOUT_MS);
+            mx.on("error", () => done(null));
+            mx.on("close", () => done(parseLoudness(stderr)));
+            mx.stderr.on("data", (c) => {
+                stderr += c.toString();
+                if (stderr.length > 200000) stderr = stderr.slice(-100000);
+            });
+        });
     }
 
     _runPipeline(ytdlp, ffmpeg, uri) {

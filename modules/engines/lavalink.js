@@ -160,6 +160,26 @@ class LavalinkEngine extends BaseEngine {
         );
     }
 
+    /**
+     * `_resolveRemote` with one retry for node hiccups.
+     *
+     * Public nodes answer with an HTML error page when they rate-limit, and
+     * that arrives as an ordinary exception. A single short retry turns a
+     * transient 502 into a playing track instead of a skipped one.
+     */
+    async _resolveWithRetry(trackRow) {
+        try {
+            return await this._resolveRemote(trackRow);
+        } catch (e) {
+            const msg = String(e?.message || e);
+            if (!/halaman error|dibatasi|not connected|disconnected|tidak valid|gagal me-resolve/i.test(msg)) {
+                throw e;
+            }
+            await new Promise((r) => setTimeout(r, 700));
+            return this._resolveRemote(trackRow);
+        }
+    }
+
     _setupListeners(player) {
         if (this._listenersWired) return;
 
@@ -268,6 +288,10 @@ class LavalinkEngine extends BaseEngine {
 
         this._setupListeners(player);
         this._trackEnded = false;
+        // Set by this call only; the controller uses it to cache the encoded
+        // blob so the next play needs no network resolve at all.
+        this.lastResolvedEncoded = null;
+        let mirrored = false;
 
         let track;
         if (trackRow.file_path) {
@@ -325,19 +349,12 @@ class LavalinkEngine extends BaseEngine {
         // only; without resolving it here, play() resolves successfully while
         // Lavalink is never asked to play anything — the "pesan muncul tapi
         // tidak nyanyi" symptom.
-        if (!track?.track && typeof this.poru?.resolve === "function") {
-            const query = trackRow.uri
-                || [trackRow.artist || trackRow.author, trackRow.title].filter(Boolean).join(" - ");
-            if (query) {
-                try {
-                    const res = await safeResolve(this.poru, { query, requester: this.requester });
-                    if (res && typeof res === "object" && Array.isArray(res.tracks) && res.tracks.length) {
-                        track = res.tracks[0];
-                    }
-                } catch (e) {
-                    console.warn(`[lavalink] resolve gagal untuk "${query}": ${e.message}`);
-                }
-            }
+        //
+        // Resolving costs a round-trip to a node that may be rate-limiting, so
+        // the controller caches the blob it gets back and later plays need no
+        // network at all (see lastResolvedEncoded below).
+        if (!track?.track) {
+            track = await this._resolveWithRetry(trackRow);
         }
 
         if (!track?.track) {
@@ -366,6 +383,7 @@ class LavalinkEngine extends BaseEngine {
                 + `untuk "${trackRow.title || track?.info?.title || "?"}"`
             );
             track = mirror;
+            mirrored = true;
         }
 
         // Play the track DIRECTLY through the node instead of pushing it onto
@@ -391,10 +409,31 @@ class LavalinkEngine extends BaseEngine {
             // race), EVERY later track loads fine, reports playing, and sends
             // zero audio frames. Measured cause of 317 "Audio tidak keluar"
             // stalls across 134 tracks on an otherwise healthy node.
-            await player.node.rest.updatePlayer({
-                guildId: this.guildId,
-                data: { track: { encoded }, paused: false },
-            });
+            try {
+                await player.node.rest.updatePlayer({
+                    guildId: this.guildId,
+                    data: { track: { encoded }, paused: false },
+                });
+            } catch (e) {
+                // A cached encoded blob can go stale (video removed, node
+                // rebuilt its source). Drop it and resolve once more instead of
+                // skipping a track that is perfectly available.
+                if (!trackRow.encoded) throw e;
+                console.warn(`[lavalink] encoded cache ditolak node (${e.message}) — resolve ulang`);
+                delete trackRow.encoded;
+                this.lastResolvedEncoded = null;
+                track = await this._resolveWithRetry(trackRow);
+                await player.node.rest.updatePlayer({
+                    guildId: this.guildId,
+                    data: { track: { encoded: track.track }, paused: false },
+                });
+                mirrored = false;
+            }
+            // Remember what the node accepted so the controller can cache it.
+            // Skipped for mirrored tracks: the blob belongs to a different
+            // source than the row (Spotify row → YouTube audio), and caching it
+            // would pin the row to a mirror that may not exist later.
+            if (!mirrored) this.lastResolvedEncoded = track.track || null;
             player.position = 0;
             player.isPlaying = true;
             player.paused = false;
@@ -469,6 +508,38 @@ class LavalinkEngine extends BaseEngine {
         const player = this._getPlayer();
         if (!player) return 0;
         return typeof player.position === "number" ? player.position : 0;
+    }
+
+    /**
+     * Authoritative position straight from the node.
+     *
+     * `getPositionMs()` returns Poru's cached `player.position`, which is only
+     * as fresh as the last `playerUpdate` frame the node sent. That is fine for
+     * a progress bar and useless for a stall check: a track that is buffering
+     * and a node that has not spoken in six seconds look identical. This asks
+     * the node itself, so "no audio" can be distinguished from "no news".
+     *
+     * Returns null when the node cannot be asked (no REST client, HTTP error,
+     * unknown payload shape) — callers then fall back to the cached value.
+     */
+    async getLivePositionMs() {
+        const player = this._getPlayer();
+        const rest = player?.node?.rest;
+        if (!rest || typeof rest.getAllPlayers !== "function") return null;
+        try {
+            const players = await rest.getAllPlayers();
+            if (!players) return null;
+            const entry = Array.isArray(players)
+                ? players.find((p) => p?.guildId === this.guildId)
+                : players[this.guildId];
+            const pos = entry?.state?.position;
+            if (!Number.isFinite(pos)) return null;
+            // Keep the cached copy in sync so the progress bar catches up too.
+            player.position = pos;
+            return pos;
+        } catch {
+            return null;
+        }
     }
 
     async destroy() {

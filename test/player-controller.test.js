@@ -794,7 +794,7 @@ test("22. a track that never advances position is reported as stalled, not playi
     assert.ok(controller.lastError, "a stalled track must record an error");
     assert.match(controller.lastError.message, /Audio tidak keluar/i);
     assert.match(controller.lastError.message, /posisi tetap 0/i);
-    controller.constructor.STALL_TIMEOUT_MS = 7000;
+    controller.constructor.STALL_TIMEOUT_MS = 15000;
     await controller.destroy();
 });
 
@@ -810,7 +810,88 @@ test("23. a track whose position advances is NOT flagged as stalled", async () =
     await new Promise((r) => setTimeout(r, 1400));
 
     assert.equal(controller.currentError, null, "healthy playback must not raise a banner");
-    controller.constructor.STALL_TIMEOUT_MS = 7000;
+    controller.constructor.STALL_TIMEOUT_MS = 15000;
+    await controller.destroy();
+});
+
+test("23b. a stale cached position is not a stall when the node reports progress", async () => {
+    // Reported bug: the node sends playerUpdate in ~5 s steps, so Poru's cached
+    // position can still read 0 long after audio started. The old 7 s window
+    // reloaded the track at that point — heard as "awalnya bunyi, lalu berhenti".
+    // The node is the only authority on whether frames are flowing.
+    class StaleCacheEngine extends MockEngine {
+        constructor() {
+            super("lavalink");
+            this.liveCalls = 0;
+        }
+        getPositionMs() { return 0; }
+        async getLivePositionMs() {
+            this.liveCalls += 1;
+            return 4200;
+        }
+    }
+
+    const engine = new StaleCacheEngine();
+    const controller = new PlayerController({
+        isLavalinkReady: () => true,
+        createLavalinkEngine: () => engine,
+    });
+    controller.constructor.STALL_TIMEOUT_MS = 300;
+
+    await controller.enqueue([{ id: 96, title: "Quiet Cache", uri: "https://yt.com/q" }], "user");
+    await new Promise((r) => setTimeout(r, 1400));
+
+    assert.equal(controller.currentError, null, "the node said it was playing — no banner");
+    assert.ok(engine.liveCalls >= 1, "the node must be asked before declaring a stall");
+    controller.constructor.STALL_TIMEOUT_MS = 15000;
+    await controller.destroy();
+});
+
+test("23c. every queue entry gets its own reload budget", async () => {
+    const engine = new MockEngine("lavalink");
+    const controller = new PlayerController({
+        isLavalinkReady: () => true,
+        createLavalinkEngine: () => engine,
+    });
+
+    const first = { track: { id: 201, title: "First" }, requester: "u" };
+    const second = { track: { id: 202, title: "Second" }, requester: "u" };
+    controller.queue = [first, second];
+    controller.currentIndex = 1;
+    // Pretend the previous track already spent its reload.
+    controller._stallTrackRef = first;
+    controller._stallRetries = 1;
+
+    await controller.playCurrent();
+    assert.equal(controller._stallRetries, 0, "a new entry must reset the budget");
+    await controller.destroy();
+});
+
+test("23d. the encoded blob the node accepted is cached on the track", async () => {
+    // Every play of a library row used to resolve against the node. When the
+    // node was rate-limiting it answered with HTML and the track was skipped
+    // with "tidak ada encoded track". Caching what the node accepted removes
+    // that round-trip for every later play.
+    class EncodingEngine extends MockEngine {
+        async play(trackRow, options) {
+            this.lastResolvedEncoded = "QAAA-cached-blob";
+            return super.play(trackRow, options);
+        }
+    }
+
+    const engine = new EncodingEngine();
+    const cached = [];
+    const controller = new PlayerController({
+        isLavalinkReady: () => true,
+        createLavalinkEngine: () => engine,
+        library: { attachEncoded: (id, enc) => { cached.push({ id, enc }); } },
+    });
+
+    const track = { id: 301, title: "Cache Me", uri: "https://y/1" };
+    await controller.enqueue([track], "u");
+
+    assert.deepEqual(cached, [{ id: 301, enc: "QAAA-cached-blob" }]);
+    assert.equal(track.encoded, "QAAA-cached-blob", "the in-memory row is updated too");
     await controller.destroy();
 });
 

@@ -59,7 +59,8 @@ const SCHEMA_SQL = `
         downloaded_at  INTEGER,
         play_count     INTEGER NOT NULL DEFAULT 0,
         last_played_at INTEGER,
-        loudness_lufs  REAL
+        loudness_lufs  REAL,
+        encoded        TEXT
     );
     CREATE INDEX IF NOT EXISTS idx_tracks_sha256 ON tracks(sha256);
     CREATE INDEX IF NOT EXISTS idx_tracks_artist ON tracks(artist);
@@ -110,6 +111,11 @@ function ensureColumn(table, column, definition) {
     }
 }
 ensureColumn("tracks", "loudness_lufs", "REAL");
+// Cached Lavalink encoded track. Playing a library row without it costs a
+// network resolve against the node — which fails outright when the node is
+// rate-limiting ("tidak ada encoded track"). Cache what the node hands back
+// and later plays are pure local lookups.
+ensureColumn("tracks", "encoded", "TEXT");
 
 // ---- Default settings for the library/foundation phase. ----
 // Only sets keys that don't yet exist so user values are never overwritten.
