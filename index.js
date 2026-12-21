@@ -199,8 +199,24 @@ async function ensurePoru() {
             // client.user.id) and wires the library-specific voice packet
             // listener. Without these, Node.connect throws "No user id
             // found" when we addNode().
+            // Guard: Poru.init() reads this.client.user.id unguarded, so calling
+            // it while the Discord login is not ready (client.user === null)
+            // throws "Cannot read properties of null (reading 'id')" — that
+            // leaked to the dashboard as a red banner. Wait for the user to
+            // appear instead of calling init() on a half-initialised client.
+            if (!client.user) {
+                // Bounded wait: an invalid token never becomes ready, and an
+                // unbounded await here would hang the whole Poru setup.
+                const gotUser = await new Promise((resolve) => {
+                    const timer = setTimeout(() => { client.off("ready", onReady); resolve(false); }, 15000);
+                    const onReady = () => { clearTimeout(timer); resolve(true); };
+                    client.once("ready", onReady);
+                });
+                if (!gotUser) {
+                    throw new Error("Discord login belum siap (token ditolak?) — Lavalink ditunda");
+                }
+            }
             if (!poru.isActivated) await poru.init();
-            // Wait one tick for client.user to be populated.
             if (!poru.userId && client.user?.id) poru.userId = client.user.id;
             await poru.addNode({
                 name: "main",
@@ -218,6 +234,9 @@ async function ensurePoru() {
             });
             poruDirty = false;
         })();
+        // A rejected init must not stay cached forever: the next call would
+        // keep getting the same stale failure even after the login recovers.
+        poruInitPromise.catch(() => { poruInitPromise = null; });
     }
     return poruInitPromise;
 }
