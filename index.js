@@ -12,13 +12,10 @@
 
 require("dotenv").config();
 
-const TOKEN = process.env.TOKEN_USER;
 const WEB_PORT = Number(process.env.WEB_PORT || 3434);
 
-if (!TOKEN) {
-    console.error("❌ Missing TOKEN_USER in .env. Add it and try again.");
-    process.exit(1);
-}
+// Token tidak lagi wajib ada di .env: bisa diisi dari dashboard
+// (Pengaturan → Token Bot) dan disimpan di SQLite. Lihat getDiscordToken().
 
 // Process-level safety nets. Lavalink / Poru sometimes throws inside
 // timers or async microtasks. We log and keep running instead of dying.
@@ -32,6 +29,7 @@ process.on("unhandledRejection", (reason) => {
 const db = require("./modules/database");
 
 const cfgMod = require("./modules/config");
+const { getDiscordToken } = cfgMod;
 const runtimeMod = require("./modules/runtime");
 const auth = require("./modules/auth");
 const stateMod = require("./modules/state");
@@ -753,6 +751,9 @@ const ctx = {
     internalLeaveVC: (force) => leaveVC(force, false),
     probePermissions,
     intentionalDisconnect: false,
+    // Called by POST/DELETE /api/bot-token after the token has been saved.
+    // Restart the process so the new token is used on the next login.
+    onBotTokenChanged: () => scheduleRestartForToken(),
     set intentionalDisconnect(v) { intentionalDisconnect = v; },
     get intentionalDisconnect() { return intentionalDisconnect; },
     syncStateFromPlayer,
@@ -976,6 +977,39 @@ if (MEMORY_LOG_MS > 0) {
     }, MEMORY_LOG_MS).unref();
 }
 
+// --- Discord login + token rotation ------------------------------------------
+// The bot signs in with the token saved from the dashboard when there is one
+// (Pengaturan → Token Bot), falling back to .env TOKEN_USER.
+// discord.js-selfbot's client is single-use: once destroy() runs, its gateway
+// manager stays destroyed and the same Client can never connect again. A fresh
+// client would also orphan Poru / voice-bridge references, so swapping the token
+// exits the process and lets systemd (Restart=always) bring it back reading the
+// new token. No hand-rebuilt listeners to go stale.
+async function loginDiscord(token) {
+    if (!token) {
+        stateMod.patch({ lastError: "Token Discord belum diisi — buka Pengaturan → Token Bot" });
+        console.error("❌ Token Discord kosong — isi lewat Pengaturan → Token Bot");
+        return false;
+    }
+    try {
+        await client.login(token);
+        return true;
+    } catch (e) {
+        stateMod.patch({ botReady: false, lastError: `Login Discord gagal: ${e.message}` });
+        console.error(`❌ Login failed: ${e.message}`);
+        return false;
+    }
+}
+
+function scheduleRestartForToken() {
+    console.log("♻️  Token Discord berubah — restart proses untuk login ulang…");
+    setTimeout(() => {
+        // Under systemd this is a clean restart (Restart=always). Started by
+        // hand, the message above tells the operator to bring it back up.
+        process.exit(0);
+    }, 300).unref();
+}
+
 client.once("ready", async () => {
     console.log(`🔥 Login OK: ${client.user.tag} (${client.user.id})`);
     stateMod.patch({ botReady: true });
@@ -1010,7 +1044,8 @@ client.once("ready", async () => {
     }
 });
 
-client.login(TOKEN).catch((e) => console.error(`❌ Login failed: ${e.message}`));
+// Login with the token saved from the dashboard (if any), else .env TOKEN_USER.
+loginDiscord(getDiscordToken());
 
 async function shutdown() {
     console.log("\n🛑 Shutting down…");

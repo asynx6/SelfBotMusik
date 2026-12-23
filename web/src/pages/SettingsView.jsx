@@ -23,6 +23,9 @@ export default function SettingsView({ onNotification }) {
   const [newPw, setNewPw] = useState("");
   const [confirmPw, setConfirmPw] = useState("");
   const [pwBusy, setPwBusy] = useState(false);
+  const [botToken, setBotToken] = useState("");
+  const [savingToken, setSavingToken] = useState(false);
+  const [tokenInfo, setTokenInfo] = useState({ username: null, pendingRestart: false });
 
   useEffect(() => {
     api.getConfig()
@@ -128,6 +131,46 @@ export default function SettingsView({ onNotification }) {
       window.location.href = "/login";
     } catch (err) {
       onNotification?.("error", err.message);
+    }
+  };
+
+  const handleSaveBotToken = async (e) => {
+    e?.preventDefault();
+    if (!botToken.trim()) {
+      onNotification?.("error", "Token Discord tidak boleh kosong");
+      return;
+    }
+    setSavingToken(true);
+    try {
+      const res = await api.saveBotToken(botToken.trim());
+      setBotToken("");
+      setTokenInfo({
+        username: res.user?.username || null,
+        pendingRestart: true,
+      });
+      onNotification?.(
+        "success",
+        res.user?.username
+          ? `Token valid (@${res.user.username}). Bot restart untuk login ulang…`
+          : "Token tersimpan. Bot restart untuk login ulang…"
+      );
+    } catch (err) {
+      onNotification?.("error", err.message);
+    } finally {
+      setSavingToken(false);
+    }
+  };
+
+  const handleClearBotToken = async () => {
+    setSavingToken(true);
+    try {
+      await api.clearBotToken();
+      setTokenInfo({ username: null, pendingRestart: true });
+      onNotification?.("success", "Token Discord dihapus. Bot restart memakai token .env.");
+    } catch (err) {
+      onNotification?.("error", err.message);
+    } finally {
+      setSavingToken(false);
     }
   };
 
@@ -416,6 +459,101 @@ export default function SettingsView({ onNotification }) {
           </p>
         </div>
       </div>
+
+      {/* Discord bot token. Kept outside the main save button: it restarts the
+          process after a successful save, which is a different action from
+          saving preferences. */}
+      <section style={{ borderTop: "1px solid var(--border)", marginTop: 30, paddingTop: 24 }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 6 }}>
+          <KeyRound size={18} color="var(--accent)" />
+          <h2 style={{ fontSize: 16, fontWeight: 700 }}>Token Bot Discord</h2>
+        </div>
+        <p style={{ color: "var(--fg-secondary)", fontSize: 12.5, lineHeight: 1.6, marginBottom: 14 }}>
+          Token akun Discord (user token, bukan bot token) yang dipakai bot untuk login.
+          Token disimpan di server dan tidak pernah dikirim balik ke browser.
+        </p>
+
+        <div style={{
+          display: "flex", alignItems: "flex-start", gap: 10,
+          padding: "10px 12px", marginBottom: 14,
+          borderRadius: "var(--radius-sm)",
+          border: `1px solid ${config.hasBotToken ? "rgba(0, 200, 83, 0.35)" : "rgba(255, 59, 48, 0.35)"}`,
+          background: config.hasBotToken ? "rgba(0, 200, 83, 0.10)" : "rgba(255, 59, 48, 0.10)",
+        }}>
+          <span aria-hidden="true" style={{
+            width: 8, height: 8, borderRadius: "50%", marginTop: 6, flexShrink: 0,
+            background: config.hasBotToken ? "var(--success)" : "var(--error)",
+          }} />
+          <div style={{ minWidth: 0 }}>
+            <div style={{ fontSize: 13, fontWeight: 600 }}>
+              {config.hasBotToken
+                ? `Token tersimpan${config.botTokenSource === "ui" ? " (dari dashboard)" : " (dari .env)"}`
+                : "Token Discord belum diisi"}
+            </div>
+            <div style={{ fontSize: 12, color: "var(--fg-secondary)", lineHeight: 1.5 }}>
+              {tokenInfo.pendingRestart
+                ? "Bot sedang restart untuk memakai token baru — tunggu beberapa detik lalu muat ulang halaman ini."
+                : config.hasBotToken
+                  ? "Ganti token di bawah hanya jika token lama sudah tidak valid."
+                  : "Isi token agar bot bisa login ke Discord."}
+            </div>
+          </div>
+        </div>
+
+        <form onSubmit={handleSaveBotToken} style={{ display: "grid", gap: 10, maxWidth: 420 }}>
+          <input
+            type="password"
+            value={botToken}
+            onChange={(e) => setBotToken(e.target.value)}
+            placeholder="Tempel token Discord di sini"
+            autoComplete="off"
+            spellCheck={false}
+            style={{ width: "100%" }}
+          />
+          <div style={{ display: "flex", gap: 10, flexWrap: "wrap" }}>
+            <button
+              type="submit"
+              disabled={savingToken}
+              style={{
+                padding: "10px 18px",
+                background: "var(--accent)",
+                color: "#fff",
+                borderRadius: "var(--radius-sm)",
+                fontWeight: 700,
+                fontSize: 13,
+                display: "flex",
+                alignItems: "center",
+                gap: 8,
+                opacity: savingToken ? 0.6 : 1,
+              }}
+            >
+              <Save size={16} /> {savingToken ? "Memeriksa…" : "Simpan Token"}
+            </button>
+            {config.botTokenSource === "ui" && (
+              <button
+                type="button"
+                onClick={handleClearBotToken}
+                disabled={savingToken}
+                style={{
+                  padding: "10px 18px",
+                  background: "transparent",
+                  border: "1px solid var(--border)",
+                  color: "var(--fg-secondary)",
+                  borderRadius: "var(--radius-sm)",
+                  fontWeight: 600,
+                  fontSize: 13,
+                  opacity: savingToken ? 0.6 : 1,
+                }}
+              >
+                Hapus Token Tersimpan
+              </button>
+            )}
+          </div>
+          <p style={{ color: "var(--fg-muted)", fontSize: 11.5 }}>
+            Token diperiksa ke Discord dulu sebelum disimpan. Setelah valid, bot restart otomatis.
+          </p>
+        </form>
+      </section>
 
       {/* Account security. Kept outside the settings block above so these
           fields cannot submit — or be submitted by — the bot configuration. */}

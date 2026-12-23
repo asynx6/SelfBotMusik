@@ -354,6 +354,54 @@ function buildServer(ctx) {
         res.json(cfg.publicConfig(ctx.RuntimeSnapshot()));
     });
 
+    // --- Discord bot token (settable from the dashboard) ---
+    // The token is validated against Discord before it is stored, so a typo
+    // cannot silently knock the bot offline. It is never echoed back — the
+    // response only says whether one is saved and where it came from.
+    app.post("/api/bot-token", async (req, res) => {
+        try {
+            const raw = String(req.body?.token || "").trim().replace(/^(Bot|Bearer)\s+/i, "");
+            if (!raw) return res.status(400).json({ error: "Token tidak boleh kosong" });
+            if (raw.length < 40) return res.status(400).json({ error: "Token terlalu pendek — salin token lengkap dari Discord" });
+
+            // Validate against Discord: GET /users/@me with the token.
+            let me = null;
+            try {
+                const r = await fetch("https://discord.com/api/v10/users/@me", {
+                    headers: { Authorization: raw, "User-Agent": "Mozilla/5.0" },
+                });
+                if (r.status === 401) return res.status(400).json({ error: "Token ditolak Discord (401 Unauthorized) — token salah atau sudah kedaluwarsa" });
+                if (!r.ok) return res.status(400).json({ error: `Discord membalas ${r.status} saat memeriksa token` });
+                me = await r.json();
+            } catch (e) {
+                return res.status(502).json({ error: `Tidak bisa memeriksa token ke Discord: ${e.message}` });
+            }
+
+            db.setSetting("discord_token", raw);
+            db.audit("bot_token_set", me?.username ? `@${me.username}` : "saved");
+            res.json({
+                ok: true,
+                user: me?.username ? { username: me.username, id: me.id } : null,
+                restart: true,
+            });
+            // Restart after the response is flushed so the new token is picked up.
+            if (typeof ctx.onBotTokenChanged === "function") ctx.onBotTokenChanged();
+        } catch (e) {
+            res.status(400).json({ error: e.message });
+        }
+    });
+
+    app.delete("/api/bot-token", (req, res) => {
+        try {
+            db.setSetting("discord_token", "");
+            db.audit("bot_token_cleared", null);
+            res.json({ ok: true, restart: true });
+            if (typeof ctx.onBotTokenChanged === "function") ctx.onBotTokenChanged();
+        } catch (e) {
+            res.status(400).json({ error: e.message });
+        }
+    });
+
     // --- Manual connect (re-build the Poru node, wait, then joinVC) ---
     app.post("/api/connect", async (_req, res) => {
         try {

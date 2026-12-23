@@ -441,3 +441,29 @@ test("POST /api/search asks the search service for every candidate", async () =>
     assert.equal(searchOpts.length, 1);
     assert.equal(searchOpts[0]?.all, true, "the search page needs the whole candidate list");
 });
+
+// ---- Discord bot token set from the dashboard ------------------------------
+// The token must be validated before it is stored: a short/garbage value is
+// rejected without ever being saved, and the config endpoint only ever reports
+// whether a token exists (never the value itself).
+test("POST /api/bot-token rejects an empty or too-short token", async () => {
+    const empty = await request("POST", "/api/bot-token", { token: "" });
+    assert.equal(empty.status, 400);
+    const short = await request("POST", "/api/bot-token", { token: "abc123" });
+    assert.equal(short.status, 400);
+    assert.match(short.json.error, /terlalu pendek/i);
+    // Nothing was stored.
+    const cfgRes = await request("GET", "/api/config");
+    assert.equal(cfgRes.json.hasBotToken, false);
+});
+
+test("GET /api/config reports token presence without leaking it", async () => {
+    testDb.prepare("INSERT INTO settings (key, value) VALUES ('discord_token', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value")
+        .run("x".repeat(72));
+    const res = await request("GET", "/api/config");
+    assert.equal(res.json.hasBotToken, true);
+    assert.equal(res.json.botTokenSource, "ui");
+    assert.equal(res.json.discord_token, undefined);
+    // Clean up so the .env fallback path is what other tests see.
+    testDb.prepare("DELETE FROM settings WHERE key = 'discord_token'").run();
+});

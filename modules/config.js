@@ -41,6 +41,21 @@ function runtimeToSettingKey(runtimeKey) {
     return map[runtimeKey] || null;
 }
 
+// Token Discord: yang disimpan di dashboard (Pengaturan → Token Bot) menang,
+// `.env` TOKEN_USER jadi cadangan. Token tidak dibaca saat require karena
+// bisa diganti dari UI tanpa edit file — lihat getDiscordToken().
+function getDiscordToken() {
+    const saved = (db.getSetting("discord_token") || "").trim();
+    if (saved) return saved;
+    return (process.env.TOKEN_USER || "").trim();
+}
+
+function tokenSource() {
+    if ((db.getSetting("discord_token") || "").trim()) return "ui";
+    if ((process.env.TOKEN_USER || "").trim()) return "env";
+    return "none";
+}
+
 function publicConfig(rt) {
     return {
         guildId: rt.guildId,
@@ -55,6 +70,9 @@ function publicConfig(rt) {
         lavaSecure: rt.lavaSecure,
         chatRequestsEnabled: Boolean(rt.chatRequestsEnabled),
         loudnessLeveling: rt.loudnessLeveling !== false,
+        // Token Discord tidak pernah dikirim balik ke browser — hanya status.
+        hasBotToken: !!getDiscordToken(),
+        botTokenSource: tokenSource(),
     };
 }
 
@@ -69,4 +87,6 @@ module.exports = {
     saveRuntime,
     publicConfig,
     maskConfigString,
+    getDiscordToken,
+    tokenSource,
 };
