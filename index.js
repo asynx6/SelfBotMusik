@@ -995,8 +995,15 @@ async function loginDiscord(token) {
         await client.login(token);
         return true;
     } catch (e) {
-        stateMod.patch({ botReady: false, lastError: `Login Discord gagal: ${e.message}` });
-        console.error(`❌ Login failed: ${e.message}`);
+        const msg = String(e?.message || e);
+        const rejected = /invalid token|4004|401|Unauthorized/i.test(msg);
+        stateMod.patch({
+            botReady: false,
+            lastError: rejected
+                ? "Token Discord ditolak (4004 Unauthorized) — token ini sudah tidak valid. Ambil token baru dari Discord lalu simpan ulang di Pengaturan → Token Bot."
+                : `Login Discord gagal: ${msg}`,
+        });
+        console.error(`❌ Login failed: ${msg}`);
         return false;
     }
 }
@@ -1012,7 +1019,7 @@ function scheduleRestartForToken() {
 
 client.once("ready", async () => {
     console.log(`🔥 Login OK: ${client.user.tag} (${client.user.id})`);
-    stateMod.patch({ botReady: true });
+    stateMod.patch({ botReady: true, lastError: null });
     resetReconnects();
 
     console.log(`🌐 Dashboard → http://localhost:${WEB_PORT}`);

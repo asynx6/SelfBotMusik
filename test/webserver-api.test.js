@@ -467,3 +467,19 @@ test("GET /api/config reports token presence without leaking it", async () => {
     // Clean up so the .env fallback path is what other tests see.
     testDb.prepare("DELETE FROM settings WHERE key = 'discord_token'").run();
 });
+
+// Regression: the player snapshot's own `lastError` must not overwrite the
+// system error channel. A dead Discord token used to be invisible because
+// GET /api/state spread the player snapshot last, replacing State.lastError
+// with the player's (usually null) value.
+test("GET /api/state keeps the system lastError separate from playback errors", async () => {
+    const stateMod = require("../modules/state");
+    stateMod.patch({ lastError: "Token Discord ditolak gateway (4004).", playbackError: null });
+    // The controller has a stale playback error from an earlier track.
+    controller.currentError = new Error("lagu apa tuh");
+    const res = await request("GET", "/api/state");
+    assert.equal(res.status, 200);
+    assert.match(res.json.lastError, /4004/, "system error must survive the merge");
+    stateMod.patch({ lastError: null });
+    controller.currentError = null;
+});

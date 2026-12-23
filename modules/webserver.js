@@ -360,7 +360,13 @@ function buildServer(ctx) {
     app.get("/api/state", (_req, res) => {
         if (pc && typeof pc.getSnapshot === "function") {
             ctx.syncStateFromPlayer?.();
-            return res.json({ ...stateMod.snapshot(), ...pc.getSnapshot() });
+            // The player snapshot carries its own `lastError` (a playback
+            // failure). Spreading it last used to clobber State.lastError, so a
+            // dead Discord token showed no banner: the dashboard looked "fine"
+            // while the bot had never logged in. Keep the two channels separate:
+            // playback failures arrive as `playbackError` via syncStateFromPlayer.
+            const { lastError: _playbackError, ...playerState } = pc.getSnapshot();
+            return res.json({ ...stateMod.snapshot(), ...playerState });
         }
         ctx.syncStateFromPlayer();
         res.json(stateMod.snapshot());

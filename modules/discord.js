@@ -99,6 +99,15 @@ function wireSafetyEvents(client, ctx) {
 
     client.on("shardDisconnect", (closeEvent, shardId) => {
         console.warn(`⚠️  WS shard disconnected (shard ${shardId}): ${closeEvent?.code}`);
+        // 4004 = gateway authentication failed: the token is dead regardless of
+        // what /users/@me said a minute ago. Surface it instead of leaving the
+        // dashboard showing a stale "ready" state.
+        if (closeEvent?.code === 4004) {
+            ctx.patch({
+                botReady: false,
+                lastError: "Token Discord ditolak gateway (4004). Ambil token baru dari Discord lalu simpan ulang di Pengaturan → Token Bot.",
+            });
+        }
     });
     client.on("shardResume", (shardId, replayed) => {
         console.log(`📶 WS shard resumed (shard ${shardId}, replayed ${replayed})`);
