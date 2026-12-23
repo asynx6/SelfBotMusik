@@ -43,8 +43,18 @@ function serializeApiTrack(track) {
 //              joinVC, leaveVC, ensurePoru, Runtime, getPlayer, stopAll, removePoruNode
 function buildServer(ctx) {
     const app = express();
-    app.use(express.json());
+    // The token endpoint accepts a secret in the body: cap the payload so a
+    // hostile request cannot make the process buffer megabytes, and keep the
+    // dashboard from being framed or MIME-sniffed by another site.
+    app.use(express.json({ limit: "64kb" }));
     app.use(cookieParser());
+    app.use((_req, res, next) => {
+        res.set("X-Frame-Options", "DENY");
+        res.set("X-Content-Type-Options", "nosniff");
+        res.set("Referrer-Policy", "no-referrer");
+        res.set("Permissions-Policy", "microphone=(), camera=(), geolocation=()");
+        next();
+    });
 
     // Services: ctx can inject mocks (tests) or pre-wired instances (task 9);
     // fall back to the singleton modules for standalone use.
@@ -292,7 +302,13 @@ function buildServer(ctx) {
     });
 
     app.post("/api/auth/login", (req, res) => {
-        const ip = req.ip || req.headers["x-forwarded-for"] || "?";
+        // Login rate limit key. Traffic arrives through the Cloudflare tunnel
+        // from 127.0.0.1, so req.ip is always the same value for every visitor:
+        // one attacker would exhaust the 10/min budget and lock the owner out.
+        // Cloudflare overwrites CF-Connecting-IP on every proxied request, so
+        // that header identifies the real client. Direct localhost requests
+        // (dev, curl) have no header and fall back to req.ip.
+        const ip = req.headers["cf-connecting-ip"] || req.ip || "?";
         if (!auth.attemptsAllowed(ip)) {
             // 10 failures per rolling minute; no separate lockout. Tell the client
             // exactly when the oldest failure drops out of the window.
@@ -315,7 +331,7 @@ function buildServer(ctx) {
         auth.recordLoginAttempt(ip, true);
         auth.pruneAttempts();
         db.db.prepare("UPDATE users SET last_login = ? WHERE username = ?").run(Date.now(), "admin");
-        auth.issueToken(res);
+        auth.issueToken(res, req);
         db.audit("login_ok", String(ip));
         console.log(`🔐 Login from ${ip}`);
         res.json({ ok: true, role: "admin" });
@@ -336,7 +352,7 @@ function buildServer(ctx) {
         if (!auth.verifyPassword("admin", current)) return res.status(401).json({ error: "Current password is wrong" });
         auth.setPassword("admin", nextPw);
         db.audit("password_changed", "length=" + String(nextPw).length);
-        auth.issueToken(res);
+        auth.issueToken(res, req);
         res.json({ ok: true });
     });
 

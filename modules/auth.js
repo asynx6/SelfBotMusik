@@ -86,14 +86,18 @@ function pruneAttempts() {
 setInterval(pruneAttempts, 60 * 60 * 1000).unref();
 
 // ---- Token issue/verify ----
-function issueToken(res) {
+function issueToken(res, req) {
     const token = jwt.sign({ sub: "admin", role: "admin", ts: Date.now() }, JWT_SECRET, {
         expiresIn: SESSION_TTL,
     });
+    // Dashboard is reachable through the Cloudflare tunnel (HTTPS → local http),
+    // so mark the cookie Secure whenever the original request was HTTPS. Plain
+    // local http access (curl on :3434) keeps working.
+    const https = req?.secure || req?.headers?.["x-forwarded-proto"] === "https";
     res.cookie(SESSION_COOKIE, token, {
         httpOnly: true,
         sameSite: "strict",
-        secure: false, // set true behind HTTPS proxy
+        secure: !!https,
         maxAge: SESSION_TTL * 1000,
         path: "/",
     });

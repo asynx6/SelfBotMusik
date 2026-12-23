@@ -317,3 +317,56 @@ test("login: successful attempts do not consume the failure budget", async () =>
     });
     assert.equal(wrong.status, 401, "successes must not count toward the 10/minute limit");
 });
+
+// ---- Security hardening behind the Cloudflare tunnel ------------------------
+// The dashboard is published through cloudflared, so every proxied request
+// arrives from 127.0.0.1. Keying the login limiter on req.ip would let one
+// visitor spend the whole 10/min budget and lock the owner out; the tunnel's
+// CF-Connecting-IP header identifies the real client.
+test("login: rate limit is keyed per CF-Connecting-IP, not the tunnel address", async () => {
+    // Earlier tests leave the admin password at newpass123; reset it here.
+    auth.setPassword("admin", "changeme");
+    testDb.prepare("DELETE FROM login_attempts").run();
+    for (let i = 0; i < 10; i++) {
+        await fetch(base() + "/api/auth/login", {
+            method: "POST",
+            headers: { "content-type": "application/json", "cf-connecting-ip": "203.0.113.7" },
+            body: JSON.stringify({ password: "wrong-" + i }),
+        });
+    }
+    const blocked = await fetch(base() + "/api/auth/login", {
+        method: "POST",
+        headers: { "content-type": "application/json", "cf-connecting-ip": "203.0.113.7" },
+        body: JSON.stringify({ password: "wrong-again" }),
+    });
+    assert.equal(blocked.status, 429, "the attacker is throttled");
+
+    // A different visitor (different CF header) must still be able to log in.
+    const other = await fetch(base() + "/api/auth/login", {
+        method: "POST",
+        headers: { "content-type": "application/json", "cf-connecting-ip": "198.51.100.9" },
+        body: JSON.stringify({ password: "changeme" }),
+    });
+    assert.equal(other.status, 200, "the owner behind another IP is not locked out");
+    testDb.prepare("DELETE FROM login_attempts").run();
+});
+
+test("login: cookie is Secure when the request came over HTTPS", async () => {
+    auth.setPassword("admin", "changeme");
+    testDb.prepare("DELETE FROM login_attempts").run();
+    const res = await fetch(base() + "/api/auth/login", {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-forwarded-proto": "https" },
+        body: JSON.stringify({ password: "changeme" }),
+    });
+    assert.equal(res.status, 200);
+    assert.match(setCookies(res)[0], /;\s*Secure/i, "cookie must be Secure behind HTTPS");
+    assert.match(setCookies(res)[0], /HttpOnly/i);
+});
+
+test("responses carry anti-framing / nosniff headers", async () => {
+    const res = await fetch(base() + "/api/auth/status");
+    assert.equal(res.headers.get("x-frame-options"), "DENY");
+    assert.equal(res.headers.get("x-content-type-options"), "nosniff");
+    assert.equal(res.headers.get("referrer-policy"), "no-referrer");
+});
