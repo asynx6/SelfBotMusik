@@ -857,13 +857,14 @@ function serializeTrack(t, isCurrent) {
     };
 }
 async function stopAll() {
-    // playerMod.stopAll() only patches State. Without clearing the controller,
-    // its next state emit resurrects a stale "playing" track (silent playback
-    // in the UI) after a settings save or node cycle.
+    // PlayerController is the single queue owner. The old code also called
+    // playerMod.stopAll() (Poru's own queue) right after, so two schedulers
+    // were stopped/patched independently and could disagree about state.
     if (playerController) {
         try { await playerController.stop(); } catch (e) {
             console.warn("controller stop:", e.message);
         }
+        return;
     }
     return playerMod.stopAll(poru, runtimeMod.Runtime);
 }
@@ -979,15 +980,10 @@ const ctx = {
     get intentionalDisconnect() { return intentionalDisconnect; },
     syncStateFromPlayer,
     getPlayer: () => { try { return poru.players.get(RuntimeSnapshot().guildId) || null; } catch { return null; } },
-    enqueue: (q, r) => playerMod.enqueue(poru, q, r, ensurePoru, joinVC, runtimeMod.Runtime),
-    skipTrack: () => playerMod.skipTrack(poru, runtimeMod.Runtime),
+    // Playback is owned exclusively by PlayerController. Legacy
+    // playerMod.enqueue/skipTrack/etc. are intentionally NOT exposed here:
+    // two queue owners (ours + Poru's) drifted apart.
     stopAll,
-    togglePause: () => playerMod.togglePause(poru, runtimeMod.Runtime),
-    setVolume: (v) => playerMod.setVolume(poru, runtimeMod.Runtime, v),
-    cycleLoop: () => playerMod.cycleLoop(),
-    setLoop: (m) => playerMod.setLoop(m),
-    removeAt: (i) => playerMod.removeAt(poru, runtimeMod.Runtime, i),
-    clearQueue: () => playerMod.clearQueue(poru, runtimeMod.Runtime),
     applyRuntimeConfig: (p) => runtimeMod.applyRuntimeConfig(p, {
         ensurePoru,
         leaveVC,
@@ -1116,7 +1112,8 @@ discordMod.wireSafetyEvents(client, {
             if (playerController) {
                 result = await playerController.enqueue(rows, requester);
             } else {
-                await ctx.enqueue(query, requester);
+                // Single queue owner: never fall back to Poru's own queue.
+                return { error: "Player controller belum siap — coba lagi sebentar" };
             }
             return {
                 ok: true,

@@ -12,12 +12,12 @@ Baseline: Node 22.23.4, `npm test` = 248 tests / 247 pass / 0 fail / 0 cancelled
 |---|-------|--------|--------------|-------------|------|--------|
 | 0 | Baseline test (4 cancelled di poru-events) | FIXED | `waitForReady` memakai `timer.unref()` → event loop Node 22 habis sebelum timeout → node:test membatalkan promise | `modules/poru-manager.js` | `test/poru-events.test.js` (11/11) | `aca9a3c` |
 | 1 | Koneksi Lavalink & voice | LIVE (sebelum audit) | — | — | `test/poru-events.test.js`, `voice-bridge.test.js` | `1ee0b97` |
-| 2 | Pencarian teks/URL/YouTube playlist/SoundCloud | TODO | | | | |
-| 3 | Spotify track/playlist/album | FIXED (mock; live BELUM DIVERIFIKASI) | `_mirrorToPlayable` ambil `tracks[0]` tanpa skor/durasi; `_isMetadataOnly` buang mirror bawaan node tanpa cek `/v4/info` + posisi; tidak ada cache pemetaan | `modules/track-matching.js` (baru), `modules/engines/lavalink.js`, `modules/library.js`, `modules/database.js` (tabel `track_mappings`), `index.js` | `test/spotify-matching.test.js` (29 kasus: 22 pure + 7 engine), `test/lavalink-playable-source.test.js` | lihat commit |
-| 4 | Play/pause/resume/stop/seek | TODO | | | | |
-| 5 | Skip/jump/loop/shuffle | TODO | | | | |
-| 6 | Antrian add/play-next/play-now/reorder/remove/clear | TODO | | | | |
-| 7 | Chat request Discord | TODO | | | | |
+| 2 | Pencarian teks/URL/YouTube playlist/SoundCloud | FIXED | `/api/play` memanggil search tanpa `opts.all` → playlist hanya lagu pertama; satu baris rusak membatalkan seluruh playlist | `modules/webserver.js` | `test/search-sources.test.js`, `test/play-playlist.test.js` | lihat commit |
+| 3 | Spotify track/playlist/album | FIXED (mock; live BELUM DIVERIFIKASI) | `_mirrorToPlayable` ambil `tracks[0]` tanpa skor/durasi; `_isMetadataOnly` buang mirror bawaan node tanpa cek `/v4/info` + posisi; tidak ada cache pemetaan | `modules/track-matching.js` (baru), `modules/engines/lavalink.js`, `modules/library.js`, `modules/database.js` (tabel `track_mappings`), `index.js` | `test/spotify-matching.test.js` (29 kasus: 22 pure + 7 engine), `test/lavalink-playable-source.test.js`, `test/playlist-failure.test.js` | `d90ca28` |
+| 4 | Play/pause/resume/stop/seek | FIXED (stop/pause) | Stop tidak membatalkan transisi stall yang tertunda; pause bisa diabaikan watchdog | `modules/player-controller.js` | `test/skip-stability.test.js` (stop/pause vs stall), `test/player-controller.test.js` | `422d0c6` |
+| 5 | Skip/jump/loop/shuffle | FIXED | `/api/skip` → `next()` memutar ulang lagu sama di TRACK loop; transisi tidak diserialkan (skip dobel/track end/stall balapan) | `modules/player-controller.js`, `modules/webserver.js` | `test/skip-stability.test.js`, `test/webserver-skip.test.js` | `422d0c6` |
+| 6 | Antrian add/play-next/play-now/reorder/remove/clear | FIXED | Jalur legacy `modules/player.js` (antrian Poru) masih dipakai webserver/ctx saat pc null; `stopAll` memanggil dua pemilik antrian | `modules/webserver.js`, `index.js` | `test/play-playlist.test.js`, `test/webserver-api.test.js` | lihat commit |
+| 7 | Chat request Discord | FIXED (fallback legacy dihapus) | Fallback `ctx.enqueue` memakai antrian Poru bila controller belum siap | `index.js` | `test/chat-requests.test.js` | lihat commit |
 | 8 | Volume & loudness leveling | TODO | | | | |
 | 9 | Download/upload/library/cover/dedup | TODO | | | | |
 | 10 | Playback file lokal & handoff engine | LIVE (sebelum audit) | — | — | `test/offline-regression.test.js`, `engines.test.js` | `1ee0b97` |

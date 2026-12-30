@@ -540,27 +540,37 @@ function buildServer(ctx) {
         }
     });
 
-    // --- Legacy dashboard endpoints, routed through PlayerController when available. ---
+    // --- Playback endpoints (single queue owner: PlayerController). ---
+    // The legacy Poru queue path is intentionally gone: two queue owners
+    // drifted apart. If the controller is unavailable these routes fail
+    // loudly instead of silently using a second scheduler.
     app.post("/api/play", async (req, res) => {
         try {
             const query = req.body?.query || "";
             const requester = req.body?.requester || "Web";
             if (!query) return res.status(400).json({ error: "Query required" });
-            if (pc) {
-                if (typeof searchTracksFn !== "function") {
-                    return res.status(400).json({ error: "Search service unavailable" });
-                }
-                const tracks = await searchTracksFn(query, requester);
-                if (!tracks || !tracks.length) return res.status(400).json({ error: "No results" });
-                for (const info of tracks) lib.upsertFromLavalink(info);
-                const rows = tracks.map((info) => lib.findBySourceKey(`${info.sourceName}:${info.identifier}`))
-                    .filter(Boolean);
-                // "Putar" means play now, not append to the end of the queue.
-                const r = await pc.playNow(rows, requester);
-                return res.json({ ok: true, track: r });
+            if (!pc) return res.status(503).json({ error: "Player controller not available" });
+            if (typeof searchTracksFn !== "function") {
+                return res.status(400).json({ error: "Search service unavailable" });
             }
-            const r = await ctx.enqueue(query, requester);
-            res.json({ ok: true, track: r });
+            // `all: true`: a playlist/album link must return every track, not
+            // just its first song.
+            const tracks = await searchTracksFn(query, requester, { all: true });
+            if (!tracks || !tracks.length) return res.status(400).json({ error: "No results" });
+            const rows = [];
+            for (const info of tracks) {
+                // One malformed row must not abort the rest of a playlist.
+                try {
+                    const row = lib.upsertFromLavalink(info);
+                    if (row) rows.push(row);
+                } catch (e) {
+                    console.warn("api/play: skipping malformed track:", e.message);
+                }
+            }
+            if (!rows.length) return res.status(400).json({ error: "No playable tracks" });
+            // "Putar" means play now, not append to the end of the queue.
+            const r = await pc.playNow(rows, requester);
+            return res.json({ ok: true, track: r });
         } catch (e) {
             console.error("api/play:", e.message);
             res.status(400).json({ error: e.message });
@@ -569,76 +579,63 @@ function buildServer(ctx) {
 
     app.post("/api/skip", async (_req, res) => {
         try {
-            if (pc) {
-                // skip() advances exactly one track even in TRACK loop; next()
-                // is reserved for natural track-end events (which must honour
-                // TRACK loop).
-                const r = typeof pc.skip === "function" ? await pc.skip() : await pc.next();
-                return res.json({ ok: true, ...(r || {}) });
-            }
-            res.json(await ctx.skipTrack());
+            if (!pc) return res.status(503).json({ error: "Player controller not available" });
+            // skip() advances exactly one track even in TRACK loop; next()
+            // is reserved for natural track-end events (which must honour
+            // TRACK loop).
+            const r = typeof pc.skip === "function" ? await pc.skip() : await pc.next();
+            return res.json({ ok: true, ...(r || {}) });
         } catch (e) { res.status(400).json({ error: e.message }); }
     });
 
     app.post("/api/stop", async (_req, res) => {
         try {
-            if (pc) {
-                await pc.stop();
-                // Match legacy Stop behavior: also leave the voice channel.
-                try { await ctx.leaveVC(true); } catch {}
-                return res.json({ ok: true });
-            }
-            await ctx.stopAll(false);
+            if (!pc) return res.status(503).json({ error: "Player controller not available" });
+            await pc.stop();
+            // Match legacy Stop behavior: also leave the voice channel.
             try { await ctx.leaveVC(true); } catch {}
-            res.json({ ok: true });
+            return res.json({ ok: true });
         }
         catch (e) { res.status(400).json({ error: e.message }); }
     });
 
     app.post("/api/pause", async (_req, res) => {
         try {
-            if (pc) return res.json({ ok: true, ...(await pc.togglePause()) });
-            if (!ctx.getPlayer()) return res.json({ ok: true, paused: false, note: "no player" });
-            const r = await ctx.togglePause();
-            res.json({ ok: true, ...r });
+            if (!pc) return res.status(503).json({ error: "Player controller not available" });
+            return res.json({ ok: true, ...(await pc.togglePause()) });
         } catch (e) { res.status(400).json({ error: e.message }); }
     });
 
     app.post("/api/volume", async (req, res) => {
         try {
-            if (pc) return res.json({ ok: true, ...(await pc.setVolume(req.body?.volume ?? 100)) });
-            const r = await ctx.setVolume(req.body?.volume ?? 100);
-            res.json({ ok: true, ...r });
+            if (!pc) return res.status(503).json({ error: "Player controller not available" });
+            return res.json({ ok: true, ...(await pc.setVolume(req.body?.volume ?? 100)) });
         } catch (e) { res.status(400).json({ error: e.message }); }
     });
 
     app.post("/api/loop", async (req, res) => {
         try {
+            if (!pc) return res.status(503).json({ error: "Player controller not available" });
             const explicit = (req.body && Number.isInteger(req.body.mode));
-            if (pc) {
-                const r = explicit ? pc.setLoop(req.body.mode) : pc.cycleLoop();
-                return res.json({ ok: true, ...r });
-            }
-            const r = explicit ? await ctx.setLoop(req.body.mode) : await ctx.cycleLoop();
-            res.json({ ok: true, ...r });
+            const r = explicit ? pc.setLoop(req.body.mode) : pc.cycleLoop();
+            return res.json({ ok: true, ...r });
         } catch (e) { res.status(400).json({ error: e.message }); }
     });
 
     app.post("/api/clear", async (_req, res) => {
         try {
-            if (pc) return res.json({ ok: true, ...pc.clearQueue() });
-            res.json({ ok: true, ...(await ctx.clearQueue()) });
+            if (!pc) return res.status(503).json({ error: "Player controller not available" });
+            return res.json({ ok: true, ...pc.clearQueue() });
         } catch (e) { res.status(400).json({ error: e.message }); }
     });
 
     app.delete("/api/queue/:idx", async (req, res) => {
         try {
+            if (!pc) return res.status(503).json({ error: "Player controller not available" });
             const idx = Number(req.params.idx);
             // Dashboard indices start at the current track (0); the controller
             // keeps played entries internally for QUEUE loop / history.
-            if (pc) return res.json({ ok: true, ...pc.removeAt(pc.fromUiIndex(idx)) });
-            const r = await ctx.removeAt(idx);
-            res.json({ ok: true, ...r });
+            return res.json({ ok: true, ...pc.removeAt(pc.fromUiIndex(idx)) });
         } catch (e) { res.status(400).json({ error: e.message }); }
     });
 
