@@ -886,7 +886,7 @@ try {
             if (g && runtimeMod.Runtime.channelId && !poru.players.get(g)) {
                 await joinVC(g, runtimeMod.Runtime.channelId);
             }
-            return new LavalinkEngine({ poru, guildId: g });
+            return new LavalinkEngine({ poru, guildId: g, library });
         },
         createLocalEngine: ({ channelId } = {}) => new LocalEngine({
             client,

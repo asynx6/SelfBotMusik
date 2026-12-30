@@ -98,6 +98,20 @@ const SCHEMA_SQL = `
         started_at  INTEGER,
         finished_at INTEGER
     );
+    -- Accepted mirror mapping for metadata-only rows (Spotify → YouTube etc.):
+    -- keeps replays consistent and records the score that justified the pick.
+    CREATE TABLE IF NOT EXISTS track_mappings (
+        track_id   INTEGER PRIMARY KEY REFERENCES tracks(id) ON DELETE CASCADE,
+        source     TEXT NOT NULL,
+        identifier TEXT,
+        uri        TEXT,
+        encoded    TEXT NOT NULL,
+        title      TEXT,
+        author     TEXT,
+        length     INTEGER,
+        score      REAL,
+        created_at INTEGER NOT NULL
+    );
 `;
 db.exec(SCHEMA_SQL);
 
