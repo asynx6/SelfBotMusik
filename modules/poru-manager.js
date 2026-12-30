@@ -127,8 +127,13 @@ function waitForReady(poru, nodeName = "main", timeoutMs = 9000) {
         const onDisconnect = (node) => {
             if (!node || node.name === nodeName) finish(false);
         };
+        // Do NOT unref this timer. The returned promise can only settle when
+        // the timeout fires (or ready/disconnect arrives); an unref'd timer
+        // lets Node's event loop drain while the promise is still pending —
+        // under node:test that shows up as "Promise resolution is still
+        // pending but the event loop has already resolved" (cancelled tests).
+        // The timer is cleared in finish() on every other path.
         const timer = setTimeout(() => finish(false), timeoutMs);
-        if (typeof timer.unref === "function") timer.unref();
         poru.on("raw", onRaw);
         poru.on("nodeDisconnect", onDisconnect);
     });
