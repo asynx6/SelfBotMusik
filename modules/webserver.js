@@ -569,7 +569,13 @@ function buildServer(ctx) {
 
     app.post("/api/skip", async (_req, res) => {
         try {
-            if (pc) return res.json({ ok: true, ...(await pc.next()) ?? {} });
+            if (pc) {
+                // skip() advances exactly one track even in TRACK loop; next()
+                // is reserved for natural track-end events (which must honour
+                // TRACK loop).
+                const r = typeof pc.skip === "function" ? await pc.skip() : await pc.next();
+                return res.json({ ok: true, ...(r || {}) });
+            }
             res.json(await ctx.skipTrack());
         } catch (e) { res.status(400).json({ error: e.message }); }
     });
