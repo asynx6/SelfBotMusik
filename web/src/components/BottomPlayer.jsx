@@ -11,7 +11,8 @@ import {
   Heart,
   Music2,
   Radio,
-  AlertCircle
+  AlertCircle,
+  Copy
 } from "lucide-react";
 import { usePlayer } from "../context/PlayerContext";
 import { useIsMobile } from "../hooks/useMediaQuery";
@@ -158,6 +159,8 @@ export default function BottomPlayer() {
 
   // A track that could not play used to fail silently (the bot just skipped it).
   // Surface the reason so "bot nya ga nyanyi" is explainable instead of mysterious.
+  // The banner is selectable + has a copy button: the message is the whole
+  // diagnostic, and pointer-events:none made it impossible to copy.
   const activeError = state.playbackError || state.lastError;
   const errorBanner = activeError ? (
     <div
@@ -178,11 +181,22 @@ export default function BottomPlayer() {
         display: "flex",
         alignItems: "flex-start",
         gap: 8,
-        pointerEvents: "none",
+        userSelect: "text",
       }}
     >
       <AlertCircle size={14} style={{ flexShrink: 0, marginTop: 1 }} />
-      <span>{activeError}</span>
+      <span style={{ flex: 1, minWidth: 0, wordBreak: "break-word" }}>{activeError}</span>
+      <button
+        type="button"
+        onClick={() => {
+          try { navigator.clipboard?.writeText(String(activeError)); } catch {}
+        }}
+        title="Salin pesan error"
+        aria-label="Salin pesan error"
+        style={{ flexShrink: 0, color: "#ff8f8f", opacity: 0.8, padding: "0 2px" }}
+      >
+        <Copy size={13} />
+      </button>
     </div>
   ) : null;
 

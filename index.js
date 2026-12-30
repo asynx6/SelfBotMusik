@@ -161,86 +161,258 @@ function RuntimeSnapshot() {
     return { ...runtimeMod.snapshot(), loudnessLeveling: loudness.enabled };
 }
 
-const client = discordMod.createClient();
+// Fingerprint browser (User-Agent, build, dsb.) dari Settings — lihat
+// modules/fingerprint.js. Tanpa ini token dari browser lain langsung logout.
+const client = discordMod.createClient(require("./modules/fingerprint").loadRaw(db));
 // Install the voice bridge BEFORE any voice connection is attempted: it
 // re-orders the gateway packets so @discordjs/voice actually starts its UDP
 // socket. See modules/voice-bridge.js for the full explanation.
 const voiceBridge = require("./modules/voice-bridge").installVoiceBridge(client);
 const poru = poruMod.createPoru(client);
-poruMod.wirePoruEvents(poru, stateMod.patch);
+if (process.env.DEBUG_TRACK === "1") {
+    // Diagnostics for "node ready but position stays 0": shows whether Discord
+    // actually delivered the voice handshake packets Poru forwards to Lavalink.
+    client.on("raw", (packet) => {
+        if (packet?.t !== "VOICE_STATE_UPDATE" && packet?.t !== "VOICE_SERVER_UPDATE") return;
+        const d = packet.d || {};
+        if (d.guild_id !== runtimeMod.Runtime.guildId) return;
+        console.log(`[debug] ${packet.t}`, JSON.stringify({
+            channel: d.channel_id,
+            session: d.session_id ? String(d.session_id).slice(0, 8) : undefined,
+            user: d.user_id,
+            endpoint: d.endpoint,
+            token: d.token ? "yes" : "no",
+        }));
+    });
+}
+poruMod.wirePoruEvents(poru, stateMod.patch, {
+    onNodeDown: (node, code) => scheduleLavalinkReconnect(code),
+});
 
 let poruInitPromise = null;
+let poruInitKey = null;   // config the in-flight/last init was started for
 let poruDirty = false;
+let poruRebuilding = false; // true while ensurePoru() itself cycles the node
+let activeNodeCfg = null; // the node config the running Poru node was built from
 
-async function ensurePoru() {
-    const rt = RuntimeSnapshot();
-    if (!rt.lavaHost || !rt.lavaPass) {
-        const e = new Error("Set Lavalink host/password in Settings first");
-        e.code = "MISSING_LAVALINK_CONFIG";
-        throw e;
+function lavaConfigKey(rt) {
+    return [rt.lavaHost, rt.lavaPort, rt.lavaPass, rt.lavaSecure ? 1 : 0].join("|");
+}
+
+async function connectCandidate(candidate) {
+    try { await poru.removeNode("main"); } catch {}
+    await poru.addNode({
+        name: "main",
+        host: candidate.host,
+        port: candidate.port,
+        password: candidate.password,
+        secure: candidate.secure,
+        // No resumeKey/autoResume: autoResume restarted every player on open,
+        // cutting the track right after playback started. Reconnects are
+        // handled with backoff in index.js instead of Poru's tight loop.
+    });
+    const ready = await poruMod.waitForReady(poru, "main", poruMod.READY_TIMEOUT_MS);
+    if (!ready) {
+        console.warn(`⚠️  Lavalink [${candidate.name}] ${candidate.host}:${candidate.port} tidak pernah ready`);
+        try { await poru.removeNode("main"); } catch {}
+        return false;
     }
+    activeNodeCfg = candidate;
+    return true;
+}
+
+/**
+ * A Poru player is bound to the Lavalink session it was created on: its voice
+ * state (sessionId/token/endpoint) was sent to THAT node. When the node is
+ * rebuilt (config save, failover, reconnect) the new node knows nothing about
+ * the guild; updatePlayer accepts tracks and then transmits zero frames —
+ * position frozen at 0. Leave voice once here so the caller's joinVC creates a
+ * fresh player on the new node with a fresh voice handshake.
+ */
+async function dropStalePoruPlayer() {
+    const gid = runtimeMod.Runtime.guildId;
+    if (!gid) return;
+    const stale = poru.players.get(gid);
+    if (!stale) return;
+    try { poru.players.delete(gid); } catch {}
+    try {
+        stale.send({ guild_id: gid, channel_id: null, self_mute: false, self_deaf: false });
+    } catch { /* best effort — Discord will drop the old session anyway */ }
+}
+
+async function ensurePoru({ force = false } = {}) {
     if (process.env.SBM_TRACE_WS && poruDirty) {
         console.warn("   ensurePoru: rebuilding node (poruDirty). caller:\n"
             + (new Error().stack || "").split("\n").slice(2, 7).join("\n"));
     }
-    // Fast path: a healthy node that already points at the current settings is
-    // reused as-is. Rebuilding it on every call tore the WebSocket down and
-    // re-created it (the "online/depleted flicker" + duplicated 1006 closes).
-    const existing = poru.nodes.get("main");
-    if (!poruDirty && existing && existing.isConnected) return;
-    if (poruDirty) poruInitPromise = null;
-    if (!poruInitPromise) {
-        poruInitPromise = (async () => {
-            // Teardown any previous state cleanly.
-            try { await poru.removeNode("main"); } catch {}
-            // CRITICAL: call init() FIRST. It sets this.userId (from
-            // client.user.id) and wires the library-specific voice packet
-            // listener. Without these, Node.connect throws "No user id
-            // found" when we addNode().
-            // Guard: Poru.init() reads this.client.user.id unguarded, so calling
-            // it while the Discord login is not ready (client.user === null)
-            // throws "Cannot read properties of null (reading 'id')" — that
-            // leaked to the dashboard as a red banner. Wait for the user to
-            // appear instead of calling init() on a half-initialised client.
-            if (!client.user) {
-                // Bounded wait: an invalid token never becomes ready, and an
-                // unbounded await here would hang the whole Poru setup.
-                const gotUser = await new Promise((resolve) => {
-                    const timer = setTimeout(() => { client.off("ready", onReady); resolve(false); }, 15000);
-                    const onReady = () => { clearTimeout(timer); resolve(true); };
-                    client.once("ready", onReady);
-                });
-                if (!gotUser) {
-                    throw new Error("Discord login belum siap (token ditolak?) — Lavalink ditunda");
+
+    // Coalesce concurrent callers. The old code nulled `poruInitPromise` on
+    // every dirty/force call, so two callers (e.g. saving Settings while boot
+    // rejoin was still connecting) each ran connectCandidate() and removed the
+    // node the other had just added — logged as endless "tidak pernah ready" /
+    // 1006 while the node itself was healthy.
+    for (;;) {
+        const rt = RuntimeSnapshot();
+        if (!rt.lavaHost || !rt.lavaPass) {
+            const e = new Error("Set Lavalink host/password in Settings first");
+            e.code = "MISSING_LAVALINK_CONFIG";
+            throw e;
+        }
+        const key = lavaConfigKey(rt);
+        const existing = poru.nodes.get("main");
+        // Fast path: a node that is actually READY (State.connected is set by
+        // the `op: "ready"` handler) is reused as-is — whether it's the
+        // configured node or a failover one. Poru's node.isConnected is only
+        // "socket open": a dead node opens a socket and dies with 1006, so
+        // trusting it made the dashboard flash green then red.
+        const ready = !!existing && stateMod.State.connected && !!activeNodeCfg;
+        // A healthy ready node is never torn down by `force` — Connect would
+        // otherwise cycle a working node and kill playback.
+        if (!poruDirty && ready) return;
+
+        if (poruInitPromise) {
+            // An init for this exact config is already running: share it.
+            if (poruInitKey === key) return poruInitPromise;
+            // A rebuild for a DIFFERENT config is running (user saved new
+            // Lavalink settings mid-connect): wait for it, then re-evaluate.
+            try { await poruInitPromise; } catch { /* re-evaluate below */ }
+            const rt2 = RuntimeSnapshot();
+            if (lavaConfigKey(rt2) === key && !poruDirty
+                && stateMod.State.connected && poru.nodes.get("main")) return;
+            continue;
+        }
+
+        const initRt = rt;
+        const initKey = key;
+        poruRebuilding = true;
+        const p = (async () => {
+            try {
+                // CRITICAL: call init() FIRST. It sets this.userId (from
+                // client.user.id) and wires the library-specific voice packet
+                // listener. Without these, Node.connect throws "No user id
+                // found" when we addNode().
+                // Guard: Poru.init() reads this.client.user.id unguarded, so calling
+                // it while the Discord login is not ready (client.user === null)
+                // throws "Cannot read properties of null (reading 'id')" — that
+                // leaked to the dashboard as a red banner. Wait for the user to
+                // appear instead of calling init() on a half-initialised client.
+                if (!client.user) {
+                    // Bounded wait: an invalid token never becomes ready, and an
+                    // unbounded await here would hang the whole Poru setup.
+                    const gotUser = await new Promise((resolve) => {
+                        const timer = setTimeout(() => { client.off("ready", onReady); resolve(false); }, 15000);
+                        const onReady = () => { clearTimeout(timer); resolve(true); };
+                        client.once("ready", onReady);
+                    });
+                    if (!gotUser) {
+                        throw new Error("Discord login belum siap (token ditolak?) — Lavalink ditunda");
+                    }
                 }
+                if (!poru.isActivated) await poru.init();
+                if (!poru.userId && client.user?.id) poru.userId = client.user.id;
+
+                // The old player's voice registration lives in the old node's
+                // session — drop it before attaching a new node.
+                await dropStalePoruPlayer();
+
+                // Try the user's own node first, then the failover list. A node
+                // only wins if it sends `op: "ready"` within the timeout.
+                let connected = false;
+                for (const candidate of poruMod.nodeCandidates(initRt)) {
+                    if (await connectCandidate(candidate)) { connected = true; break; }
+                }
+                if (!connected) {
+                    // Every candidate declined or timed out: State.connected stays
+                    // false; rethrow so callers (Connect) see the failure.
+                    const e = new Error("Semua node Lavalink gagal ready — coba lagi beberapa saat atau ganti host di Pengaturan → Lavalink");
+                    try { stateMod.patch({ connected: false, lastError: e.message }); } catch {}
+                    throw e;
+                }
+                if (lavaConfigKey(RuntimeSnapshot()) === initKey) poruDirty = false;
+            } finally {
+                poruRebuilding = false;
             }
-            if (!poru.isActivated) await poru.init();
-            if (!poru.userId && client.user?.id) poru.userId = client.user.id;
-            await poru.addNode({
-                name: "main",
-                host: rt.lavaHost,
-                port: rt.lavaPort,
-                password: rt.lavaPass,
-                secure: rt.lavaSecure,
-                // The public node drops idle sockets (Cloudflare 524 / 1006).
-                // Without a resume key every drop destroys the players and the
-                // dashboard light blinks offline. Resuming keeps session state
-                // across a reconnect, so a 3-second blip is invisible.
-                resumeKey: "sbm-main",
-                resumeTimeout: 120,
-                autoResume: true,
-            });
-            poruDirty = false;
         })();
-        // A rejected init must not stay cached forever: the next call would
-        // keep getting the same stale failure even after the login recovers.
-        poruInitPromise.catch(() => { poruInitPromise = null; });
+        poruInitPromise = p;
+        poruInitKey = initKey;
+        const clear = () => {
+            if (poruInitPromise === p) { poruInitPromise = null; poruInitKey = null; }
+        };
+        p.then(clear, () => {
+            clear();
+            // Every candidate failed (or login was not ready). Keep retrying in
+            // the background with backoff so a node that comes online later is
+            // picked up without a manual click.
+            if (!stateMod.State.connected) scheduleLavalinkReconnect("all-nodes-down");
+        });
+        return p;
     }
-    return poruInitPromise;
 }
-function markPoruDirty() { poruDirty = true; }
+function markPoruDirty() { poruDirty = true; activeNodeCfg = null; }
 async function removePoruNode() {
+    poruRebuilding = true;
     try { await poru.removeNode("main"); } catch {}
+    finally { poruRebuilding = false; }
+    activeNodeCfg = null;
+}
+
+// --- Lavalink auto-reconnect (controlled, exponential backoff) ---------------
+// Auto-reconnect used to be disabled entirely, which meant a single transient
+// WebSocket drop (1006) left a healthy node "offline" until a manual click.
+// Reconnect with backoff instead, without autoResume (players are NOT restarted
+// mid-track; the queue is rebuilt through joinVC on the fresh node).
+let nodeReconnectTimer = null;
+let nodeReconnectAttempts = 0;
+let nodeStableTimer = null;
+
+function scheduleLavalinkReconnect(reason) {
+    if (poruRebuilding || poruInitPromise) return;
+    if (nodeReconnectTimer) return;
+    if (stateMod.State.connected) return;
+    const rt = RuntimeSnapshot();
+    if (!rt.lavaHost || !rt.lavaPass) return;
+    nodeReconnectAttempts++;
+    const delay = Math.min(60000, 1500 * Math.pow(2, Math.min(nodeReconnectAttempts - 1, 5)));
+    console.log(`🔁 Lavalink reconnect #${nodeReconnectAttempts} dalam ${Math.round(delay / 1000)}s (${reason || "drop"})`);
+    nodeReconnectTimer = setTimeout(async () => {
+        nodeReconnectTimer = null;
+        if (stateMod.State.connected || poruRebuilding) return;
+        const cur = RuntimeSnapshot();
+        if (!cur.lavaHost || !cur.lavaPass) return;
+        try {
+            await ensurePoru();
+        } catch (e) {
+            console.warn(`🔁 Lavalink reconnect gagal: ${e.message}`);
+        }
+        if (stateMod.State.connected) {
+            await rejoinAfterNodeChange();
+            // Reset the backoff once the node has stayed up for 30 s.
+            if (nodeStableTimer) clearTimeout(nodeStableTimer);
+            nodeStableTimer = setTimeout(() => { nodeReconnectAttempts = 0; }, 30000);
+            if (typeof nodeStableTimer.unref === "function") nodeStableTimer.unref();
+        } else {
+            scheduleLavalinkReconnect("retry");
+        }
+    }, delay);
+    if (typeof nodeReconnectTimer.unref === "function") nodeReconnectTimer.unref();
+}
+
+/** Fresh node = fresh session: recreate the Poru player + voice handshake. */
+async function rejoinAfterNodeChange() {
+    const rt = RuntimeSnapshot();
+    if (!rt.guildId || !rt.channelId) return;
+    if (db.getSetting("voice_stay", "1") === "0") return;
+    if (!stateMod.State.voiceConnected) return;
+    // LocalEngine is currently driving playback (and owns @discordjs/voice):
+    // do not steal voice from it mid-track. The next online track will pick
+    // the Lavalink engine up on its own.
+    if (playerController?.currentEngineType === "local" && playerController?.currentEngine) return;
+    try { await dropStalePoruPlayer(); } catch {}
+    try {
+        await joinVC(rt.guildId, rt.channelId, { lavalinkUp: true });
+    } catch (e) {
+        console.warn("rejoinAfterNodeChange:", e.message);
+    }
 }
 
 let reconnectAttempts = 0;
@@ -403,10 +575,15 @@ async function joinVC(guildId, channelId, { lavalinkUp } = {}) {
     // reloads it, which is the "first song after restart is silent" report.
     // Give a configured node a moment to come up before deciding who owns voice.
     if (lavalinkUp === undefined && lavalinkConfigured && !hasLavalink) {
-        try { await ensurePoru(); } catch { /* node may be unreachable */ }
-        const deadline = Date.now() + LAVALINK_JOIN_GRACE_MS;
-        while (!stateMod.State.connected && Date.now() < deadline) {
-            await new Promise((r) => setTimeout(r, 250));
+        // If every candidate already failed there is nothing to wait for —
+        // waiting the full grace period would just delay local playback.
+        let poruOk = true;
+        try { await ensurePoru(); } catch { poruOk = false; }
+        if (poruOk) {
+            const deadline = Date.now() + LAVALINK_JOIN_GRACE_MS;
+            while (!stateMod.State.connected && Date.now() < deadline) {
+                await new Promise((r) => setTimeout(r, 250));
+            }
         }
         hasLavalink = !!stateMod.State.connected;
     }
@@ -415,9 +592,17 @@ async function joinVC(guildId, channelId, { lavalinkUp } = {}) {
     // not block joining, because local/offline playback uses @discordjs/voice.
     if (hasLavalink) {
         try {
+            // A @discordjs/voice connection from an earlier local session would
+            // be a second voice owner (two op-4 sessions in the same channel).
+            // Drop it before Poru takes over — unless LocalEngine is actively
+            // playing right now, in which case stealing voice would cut audio.
+            if (playerController?.currentEngineType !== "local" && getVoiceConnection(guildId)) {
+                disconnectLocalVoice();
+            }
             if (!poru.isActivated) await ensurePoru();
             if (!poru.userId && client.user?.id) poru.userId = client.user.id;
             let player = poru.players.get(guildId);
+            let created = false;
             if (!player) {
                 try {
                     player = await poru.createConnection({
@@ -427,6 +612,7 @@ async function joinVC(guildId, channelId, { lavalinkUp } = {}) {
                         selfDeaf: true,
                         selfMute: false,
                     });
+                    created = true;
                 } catch (e) {
                     // Fallback to manual createPlayer if createConnection misbehaves.
                     console.warn("createConnection fallback:", e.message);
@@ -437,13 +623,40 @@ async function joinVC(guildId, channelId, { lavalinkUp } = {}) {
                         selfDeaf: true,
                         selfMute: false,
                     });
+                    created = true;
                 }
             } else if (player.voiceChannel !== channelId) {
                 player.voiceChannel = channelId;
             }
-            // Connect properly: send the VOICE_STATE_UPDATE packet + mark connected.
-            if (typeof player.connect === "function") {
+            // createPlayer() already sent the VOICE_STATE_UPDATE; sending a
+            // second op-4 right after it makes Discord issue a second voice
+            // token and can drop the first handshake.
+            if (!created && typeof player.connect === "function") {
                 player.connect({ guildId, voiceChannel: channelId, deaf: true, mute: false });
+            }
+            // When the bot is ALREADY in the channel (engine handoff Local ->
+            // Lavalink, reconnect), Discord answers op-4 with VOICE_STATE_UPDATE
+            // only — no VOICE_SERVER_UPDATE — so Poru's setServersUpdate never
+            // runs and Lavalink accepts tracks while sending zero audio
+            // (position 0). Push the cached credentials to the node ourselves.
+            const cachedVoice = voiceBridge.getLatest(guildId);
+            if (cachedVoice?.state?.session_id && player?.connection
+                && player.node?.rest?.updatePlayer) {
+                const voice = {
+                    token: cachedVoice.server.token,
+                    endpoint: cachedVoice.server.endpoint,
+                    sessionId: cachedVoice.state.session_id,
+                    channelId: channelId,
+                };
+                try {
+                    player.connection.voice = { ...player.connection.voice, ...voice };
+                } catch {}
+                try {
+                    Promise.resolve(player.node.rest.updatePlayer({
+                        guildId,
+                        data: { voice },
+                    })).catch(() => {});
+                } catch {}
             }
         } catch (e) {
             console.warn("poru join skipped (Lavalink unavailable):", e.message);
@@ -692,6 +905,14 @@ try {
         // disconnect intentional so safety auto-rejoin doesn't interfere.
         onIntentionalDisconnect: (v) => { intentionalDisconnect = !!v; },
         isLavalinkReady: () => !!stateMod.State.connected,
+        // Only a node on this machine can stream /api/stream/:id. With a
+        // remote/public node a downloaded file must play from disk (LocalEngine)
+        // instead of being re-resolved from YouTube.
+        isLocalLavalink: () => {
+            if (process.env.STREAM_BASE_URL) return true;
+            const h = String(runtimeMod.Runtime.lavaHost || "").toLowerCase();
+            return h === "127.0.0.1" || h === "localhost" || h === "::1";
+        },
         loudness,
     });
     // The controller is the source of truth while it owns playback. Without
@@ -804,7 +1025,11 @@ poru.on("playerCreate", (player) => {
 });
 poru.on("playerDestroy", (player) => {
     if (player.guildId === RuntimeSnapshot().guildId) {
-        stateMod.patch({ playing: null, queue: [], paused: false, position: 0, voiceConnected: false });
+        // Do NOT flip voiceConnected here: a Poru player is also destroyed
+        // during an engine handoff (LavalinkEngine -> LocalEngine), where the
+        // bot stays in the voice channel via @discordjs/voice. Only leaveVC()
+        // (an explicit Stop/Disconnect) changes voiceConnected.
+        stateMod.patch({ playing: null, queue: [], paused: false, position: 0 });
         broadcastNow();
     }
 });
@@ -1000,7 +1225,7 @@ async function loginDiscord(token) {
         stateMod.patch({
             botReady: false,
             lastError: rejected
-                ? "Token Discord ditolak (4004 Unauthorized) — token ini sudah tidak valid. Ambil token baru dari Discord lalu simpan ulang di Pengaturan → Token Bot."
+                ? "Token Discord ditolak (4004 Unauthorized) — token sudah tidak valid ATAU fingerprint browser tidak cocok. Ambil token baru di browser yang sama, lalu samakan Fingerprint Browser di Pengaturan → Token Bot."
                 : `Login Discord gagal: ${msg}`,
         });
         console.error(`❌ Login failed: ${msg}`);
@@ -1033,16 +1258,22 @@ client.once("ready", async () => {
     } else {
         // A supervised restart must not need a human to click Connect. The
         // saved guild/channel are the durable "stay in this VC" intent, so
-        // rejoin them on every boot once the node answers.
+        // rejoin them on every boot. A Lavalink failure must NOT block the
+        // join: downloaded tracks play locally, so fall back to local voice.
         console.log("🔁 Auto-rejoin VC after boot…");
+        let lavalinkUp = false;
         try {
             await ensurePoru();
             const t0 = Date.now();
             while (!stateMod.State.connected && Date.now() - t0 < 15000) {
                 await new Promise((r) => setTimeout(r, 200));
             }
-            const lavalinkUp = !!stateMod.State.connected;
+            lavalinkUp = !!stateMod.State.connected;
             if (!lavalinkUp) console.warn("⚠️  Lavalink belum siap saat boot — join VC mode lokal");
+        } catch (e) {
+            console.warn(`⚠️  Lavalink gagal saat boot (${e.message}) — join VC mode lokal`);
+        }
+        try {
             await joinVC(rt.guildId, rt.channelId, { lavalinkUp });
             console.log(`✅ Auto-rejoin VC berhasil (${lavalinkUp ? "lavalink" : "lokal"})`);
         } catch (e) {

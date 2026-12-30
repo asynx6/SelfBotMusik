@@ -88,6 +88,72 @@ const PLAYER_UNKNOWN_NEW = [
     "            }",
 ].join("\n");
 
+// --- 4. Node.js auto-reconnect disabled -------------------------------------
+// Poru's Node.close() schedules Node.reconnect() on every non-1000 close, and
+// Node.open() calls player.restart() for every player (autoResume). On a node
+// that drops its socket every few seconds that produced an endless
+// connect→disconnect cycle and restarted/cut the track right after playback
+// started. Drop the reconnect call: a dropped node stays offline until the
+// operator reconnects manually (Connect / Simpan Lavalink / restart).
+const NODE_TARGET = path.join(__dirname, "..", "node_modules", "poru", "dist", "src", "Node", "Node.js");
+const NODE_CLOSE_OLD = `            if (event !== 1000)
+                await this.reconnect();`;
+const NODE_CLOSE_NEW = `            // sbm: auto-reconnect disabled — a dropped node stays offline
+            // until the operator reconnects manually.`;
+
+// --- 5. Node.disconnect() must close sockets that never finished opening ----
+// The stock method returns early when `!this.isConnected`, i.e. while the
+// WebSocket is still CONNECTING. removeNode() then deletes the node from the
+// map but the half-open socket stays alive as a ghost: it later emits
+// `nodeConnect` / `op:"ready"` for a node nobody owns, flipping the dashboard
+// online with a dead session. Always tear the socket down. Also drop the
+// autoMoveNode loop: with a single "main" node it only produced unhandled
+// rejections ("No nodes are avaliable").
+const NODE_DISCONNECT_OLD = `    async disconnect() {
+        if (!this.isConnected)
+            return;
+        this.poru.players.forEach(async (player) => {
+            if (player.node == this) {
+                await player.autoMoveNode();
+            }
+            ;
+        });
+        this.ws?.close(1000, "destroy");
+        this.ws?.removeAllListeners();
+        this.ws = null;
+        this.poru.nodes.delete(this.options.name);
+        this.poru.emit("nodeDisconnect", this);
+    }`;
+const NODE_DISCONNECT_NEW = `    async disconnect(event) {
+        // sbm: always close the socket, even while it is still CONNECTING.
+        this.isConnected = false;
+        if (this.ws) {
+            this.ws.removeAllListeners();
+            try {
+                this.ws.close(1000, "destroy");
+            }
+            catch { }
+            this.ws = null;
+        }
+        this.poru.nodes.delete(this.options.name);
+        this.poru.emit("nodeDisconnect", this, event);
+    }`;
+
+// --- 6. Node.close() must not emit nodeDisconnect twice ---------------------
+// close() calls disconnect() (which emits) and then emits again with the close
+// code. The handler saw every drop twice: offline logged twice and two
+// reconnect timers scheduled. Pass the code into disconnect() and emit once.
+const NODE_CLOSE_DOUBLE_OLD = `            await this.disconnect();
+            this.poru.emit("nodeDisconnect", this, event);
+            this.poru.emit("debug", this.options.name, \`[Web Socket] Connection closed with Error code: \${event || "Unknown code"}\`);
+            // sbm: auto-reconnect disabled — a dropped node stays offline
+            // until the operator reconnects manually.`;
+const NODE_CLOSE_DOUBLE_NEW = `            await this.disconnect(event);
+            // sbm: auto-reconnect disabled — a dropped node is retried by the
+            // bot with backoff. disconnect() already emitted nodeDisconnect
+            // with the close code, so do not emit it a second time.
+            this.poru.emit("debug", this.options.name, \`[Web Socket] Connection closed with Error code: \${event || "Unknown code"}\`);`;
+
 function patch(target, oldText, newText, label, marker) {
     if (!fs.existsSync(target)) {
         console.warn(`[patch-poru] ${label}: poru not installed yet — skipping`);
@@ -107,6 +173,9 @@ function main() {
     patch(REST_TARGET, REST_OLD, REST_NEW, "content-type check", '.includes("application/json") ? await req.json()');
     patch(PLAYER_TARGET, PLAYER_OLD, PLAYER_NEW, "replaced track-end reason", "// Keep the reason");
     patch(PLAYER_TARGET, PLAYER_UNKNOWN_OLD, PLAYER_UNKNOWN_NEW, "unknown event throw", "// Ignore events this Poru build does not model.");
+    patch(NODE_TARGET, NODE_CLOSE_OLD, NODE_CLOSE_NEW, "disable auto-reconnect", "sbm: auto-reconnect disabled");
+    patch(NODE_TARGET, NODE_DISCONNECT_OLD, NODE_DISCONNECT_NEW, "disconnect closes connecting sockets", "sbm: always close the socket");
+    patch(NODE_TARGET, NODE_CLOSE_DOUBLE_OLD, NODE_CLOSE_DOUBLE_NEW, "single nodeDisconnect emission", "disconnect() already emitted nodeDisconnect");
 }
 
 if (require.main === module) main();
@@ -116,6 +185,13 @@ module.exports = {
     patch,
     REST_TARGET,
     PLAYER_TARGET,
+    NODE_TARGET,
+    NODE_CLOSE_OLD,
+    NODE_CLOSE_NEW,
+    NODE_DISCONNECT_OLD,
+    NODE_DISCONNECT_NEW,
+    NODE_CLOSE_DOUBLE_OLD,
+    NODE_CLOSE_DOUBLE_NEW,
     PLAYER_UNKNOWN_NEW,
     PLAYER_UNKNOWN_OLD,
     REST_OLD,

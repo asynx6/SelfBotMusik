@@ -67,6 +67,28 @@ function buildServer(ctx) {
     const hist = ctx.history || history;
     const rec = ctx.recommendations || recommendations;
 
+    // Restart the bot (token / fingerprint change) only AFTER the HTTP response
+    // has been written to the socket. Firing it straight after res.json() sent
+    // the process into process.exit(0) while the browser was still reading the
+    // body — the dashboard showed "Failed to fetch" even though the token had
+    // been saved.
+    function restartAfterResponse(res) {
+        const fire = () => {
+            if (typeof ctx.onBotTokenChanged === "function") ctx.onBotTokenChanged();
+        };
+        if (res.writableEnded && !res.socket?.writableLength) {
+            // Already flushed (tests with a fake res, or a fast localhost).
+            setImmediate(fire);
+            return;
+        }
+        let done = false;
+        const once = () => { if (!done) { done = true; setImmediate(fire); } };
+        res.once("finish", once);
+        res.once("close", once);
+        // Safety net: never lose the restart if neither event fires.
+        setTimeout(once, 1500).unref();
+    }
+
     // Dashboard state broadcaster: coalesces bursts, drops stalled peers, and
     // keeps a ping/pong heartbeat so dead sockets cannot accumulate.
     const broadcaster = createBroadcaster({ getSnapshot: () => stateMod.snapshot() });
@@ -406,8 +428,11 @@ function buildServer(ctx) {
                 user: me?.username ? { username: me.username, id: me.id } : null,
                 restart: true,
             });
-            // Restart after the response is flushed so the new token is picked up.
-            if (typeof ctx.onBotTokenChanged === "function") ctx.onBotTokenChanged();
+            // Restart AFTER the response is fully flushed. Calling the hook
+            // right after res.json() raced the client: the process exited
+            // while the browser was still reading the body and the dashboard
+            // showed "Failed to fetch" even though the token was saved.
+            restartAfterResponse(res);
         } catch (e) {
             res.status(400).json({ error: e.message });
         }
@@ -418,7 +443,32 @@ function buildServer(ctx) {
             db.setSetting("discord_token", "");
             db.audit("bot_token_cleared", null);
             res.json({ ok: true, restart: true });
-            if (typeof ctx.onBotTokenChanged === "function") ctx.onBotTokenChanged();
+            restartAfterResponse(res);
+        } catch (e) {
+            res.status(400).json({ error: e.message });
+        }
+    });
+
+    // --- Fingerprint browser untuk login token ---
+    // Discord memutus sesi kalau client tidak terlihat seperti browser asal
+    // token. Simpan preset / User-Agent manual ke settings; client dibuat
+    // ulang saat boot, jadi perubahan memicu restart seperti ganti token.
+    const fpMod = require("./fingerprint");
+    app.post("/api/fingerprint", (req, res) => {
+        try {
+            const patch = fpMod.normalisePatch(req.body || {});
+            if ("preset" in patch) db.setSetting("discord_fingerprint", patch.preset);
+            if ("userAgent" in patch) db.setSetting("discord_user_agent", patch.userAgent);
+            if ("build" in patch) db.setSetting("discord_build", patch.build);
+            db.audit("fingerprint_set", patch.userAgent ? `ua=${patch.userAgent.slice(0, 60)}` : (patch.preset || ""));
+            const fp = fpMod.buildFingerprint(fpMod.loadRaw(db));
+            res.json({
+                ok: true,
+                restart: true,
+                fingerprint: fpMod.loadRaw(db),
+                applied: { browser: fp.browser, browserVersion: fp.browserVersion, os: fp.os, build: fp.clientBuild, ua: fp.ua },
+            });
+            restartAfterResponse(res);
         } catch (e) {
             res.status(400).json({ error: e.message });
         }
@@ -444,7 +494,9 @@ function buildServer(ctx) {
             let lavalinkError = null;
             if (hasLavalinkConfig) {
                 try {
-                    await ctx.ensurePoru();
+                    // Manual reconnect: force a rebuild if the previous node's
+                    // socket died (auto-reconnect is disabled on purpose).
+                    await ctx.ensurePoru({ force: true });
                     const t0 = Date.now();
                     while (!stateMod.State.connected && Date.now() - t0 < 15000) {
                         await new Promise((r) => setTimeout(r, 200));

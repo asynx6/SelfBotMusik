@@ -119,3 +119,67 @@ test("voice bridge: installVoiceBridge is idempotent", () => {
     const second = installVoiceBridge(client);
     assert.equal(first, second, "the bridge must not be installed twice");
 });
+
+test("voice bridge: cached credentials prime a re-join without a fresh server update", () => {
+    const client = makeClient();
+    const bridge = client.__sbmVoiceBridge;
+
+    // First join: Discord delivers both packets as usual.
+    const conn1 = joinVoiceChannel({
+        guildId: GUILD,
+        channelId: CHANNEL,
+        adapterCreator: bridge.adapterCreator(GUILD),
+        selfDeaf: true,
+        selfMute: false,
+    });
+    conn1.on("stateChange", () => {});
+    conn1.on("error", () => {});
+    client.voice.onVoiceStateUpdate({ ...STATE_PACKET });
+    client.voice.onVoiceServer({ ...SERVER_PACKET });
+    assert.ok(bridge.getLatest(GUILD), "credentials must be cached from the first handshake");
+
+    // Engine handoff: destroy without the op-4 leave, then join again.
+    try { conn1.destroy(false); } catch {}
+
+    const conn2 = joinVoiceChannel({
+        guildId: GUILD,
+        channelId: CHANNEL,
+        adapterCreator: bridge.adapterCreator(GUILD),
+        selfDeaf: true,
+        selfMute: false,
+    });
+    conn2.on("stateChange", () => {});
+    conn2.on("error", () => {});
+
+    // Discord only answers with VOICE_STATE_UPDATE (same session) — no
+    // VOICE_SERVER_UPDATE. The cached server packet must start networking.
+    client.voice.onVoiceStateUpdate({ ...STATE_PACKET });
+    assert.equal(bridge.prime(GUILD), true);
+    const status = conn2.state.status;
+    assert.ok(
+        status === VoiceConnectionStatus.Connecting || status === VoiceConnectionStatus.Ready,
+        `primed connection should start, got ${status}`
+    );
+    try { conn2.destroy(false); } catch {}
+});
+
+test("voice bridge: leaving the channel clears cached credentials", () => {
+    const client = makeClient();
+    const bridge = client.__sbmVoiceBridge;
+    const conn = joinVoiceChannel({
+        guildId: GUILD,
+        channelId: CHANNEL,
+        adapterCreator: bridge.adapterCreator(GUILD),
+        selfDeaf: true,
+        selfMute: false,
+    });
+    conn.on("stateChange", () => {});
+    conn.on("error", () => {});
+    client.voice.onVoiceStateUpdate({ ...STATE_PACKET });
+    client.voice.onVoiceServer({ ...SERVER_PACKET });
+    assert.ok(bridge.getLatest(GUILD));
+
+    client.voice.onVoiceStateUpdate({ ...STATE_PACKET, channel_id: null });
+    assert.equal(bridge.getLatest(GUILD), null, "a real leave must invalidate the cached token");
+    try { conn.destroy(); } catch {}
+});

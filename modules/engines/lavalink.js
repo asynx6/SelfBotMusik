@@ -17,6 +17,9 @@ async function safeResolve(poru, payload) {
         if (/Cannot create property 'loadType'|<html|Unexpected token|is not valid JSON/i.test(msg)) {
             throw new Error("Node Lavalink membalas halaman error (bukan JSON) — node sedang down atau dibatasi");
         }
+        if (/No nodes are available/i.test(msg)) {
+            throw new Error("Lavalink node terputus — sambungkan ulang: Pengaturan → Koneksi → Hubungkan ke Voice, atau Simpan Lavalink untuk konek ulang");
+        }
         throw e;
     }
     if (!res || typeof res !== "object" || typeof res.loadType !== "string") {
@@ -304,7 +307,7 @@ class LavalinkEngine extends BaseEngine {
             if (!localNode) {
                 track = await this._resolveRemote(trackRow);
             } else {
-                const baseUrl = process.env.STREAM_BASE_URL || "http://127.0.0.1:3434";
+                const baseUrl = process.env.STREAM_BASE_URL || `http://127.0.0.1:${Number(process.env.WEB_PORT || 3434)}`;
                 const streamUrl = `${baseUrl}/api/stream/${trackRow.id}`;
                 let loaded = null;
                 try {
@@ -403,6 +406,22 @@ class LavalinkEngine extends BaseEngine {
             );
         }
         if (player.node?.rest?.updatePlayer) {
+            // Set the track BEFORE updatePlayer. Lavalink's TrackStartEvent
+            // travels over the WebSocket and can arrive before the HTTP reply
+            // resolves; Poru emits `trackStart` with `player.currentTrack`,
+            // which was still null at that moment — the log showed
+            // "Now playing: ?" and the dashboard briefly had no title.
+            player.position = 0;
+            player.isPlaying = true;
+            player.paused = false;
+            player.currentTrack = track;
+            // Drop anything Poru queued earlier so it cannot replay later.
+            if (player.queue) {
+                try {
+                    if (typeof player.queue.clear === "function") player.queue.clear();
+                    player.queue.length = 0;
+                } catch { /* best effort */ }
+            }
             // `paused: false` is mandatory, not cosmetic. Lavalink keeps the
             // pause flag on the player, and this call only replaces the track:
             // if the player was paused before (pause button, or a stop/resume
@@ -423,6 +442,7 @@ class LavalinkEngine extends BaseEngine {
                 delete trackRow.encoded;
                 this.lastResolvedEncoded = null;
                 track = await this._resolveWithRetry(trackRow);
+                player.currentTrack = track;
                 await player.node.rest.updatePlayer({
                     guildId: this.guildId,
                     data: { track: { encoded: track.track }, paused: false },
@@ -434,17 +454,6 @@ class LavalinkEngine extends BaseEngine {
             // source than the row (Spotify row → YouTube audio), and caching it
             // would pin the row to a mirror that may not exist later.
             if (!mirrored) this.lastResolvedEncoded = track.track || null;
-            player.position = 0;
-            player.isPlaying = true;
-            player.paused = false;
-            player.currentTrack = track;
-            // Drop anything Poru queued earlier so it cannot replay later.
-            if (player.queue) {
-                try {
-                    if (typeof player.queue.clear === "function") player.queue.clear();
-                    player.queue.length = 0;
-                } catch { /* best effort */ }
-            }
         } else if (typeof player.play === "function") {
             // Fallback for mocks / older Poru without a reachable rest client.
             if (player.queue && typeof player.queue.add === "function") {
@@ -528,6 +537,24 @@ class LavalinkEngine extends BaseEngine {
         if (!rest || typeof rest.getAllPlayers !== "function") return null;
         try {
             const players = await rest.getAllPlayers();
+            if (process.env.DEBUG_TRACK === "1") {
+                const list = Array.isArray(players)
+                    ? players.map((p) => ({
+                        guildId: p?.guildId,
+                        pos: p?.state?.position,
+                        connected: p?.state?.connected,
+                        ping: p?.state?.ping,
+                        paused: p?.paused,
+                        voice: p?.voice ? {
+                            session: String(p.voice.sessionId || "").slice(0, 6),
+                            channel: p.voice.channelId,
+                            token: p.voice.token ? "yes" : "no",
+                            endpoint: p.voice.endpoint ? "yes" : "no",
+                        } : null,
+                    }))
+                    : players;
+                console.log("[lavalink] getAllPlayers →", JSON.stringify(list));
+            }
             if (!players) return null;
             const entry = Array.isArray(players)
                 ? players.find((p) => p?.guildId === this.guildId)
@@ -542,24 +569,45 @@ class LavalinkEngine extends BaseEngine {
         }
     }
 
-    async destroy() {
+    async destroy({ leaveVoice = true } = {}) {
         this._removeListeners();
         const player = this._getPlayer();
-        if (player) {
-            if (player.queue) {
-                try {
-                    if (typeof player.queue.clear === "function") {
-                        player.queue.clear();
-                    }
-                    player.queue.length = 0;
-                } catch {}
-            }
+        if (!player) return;
+        if (player.queue) {
+            try {
+                if (typeof player.queue.clear === "function") {
+                    player.queue.clear();
+                }
+                player.queue.length = 0;
+            } catch {}
+        }
+        if (leaveVoice) {
+            // Explicit Stop/Disconnect: Poru's destroy() sends the op-4 leave
+            // so the bot actually leaves the voice channel.
             if (typeof player.stop === "function") {
                 try { await player.stop(); } catch {}
             }
             if (typeof player.destroy === "function") {
                 try { await player.destroy(); } catch {}
             }
+            return;
+        }
+        // Engine handoff (Lavalink -> Local): detach the player and stop it on
+        // the node WITHOUT sending op-4 leave. Poru's player.destroy() sends
+        // channel_id:null, which makes the bot drop out of VC and fires the
+        // auto-rejoin watchdog. The next engine joins the same channel, so the
+        // bot never leaves.
+        try { this.poru?.players?.delete?.(this.guildId); } catch {}
+        try { player.isConnected = false; } catch {}
+        const rest = player.node?.rest;
+        if (rest?.destroyPlayer) {
+            // Never let a slow/dead node block the handoff.
+            await Promise.race([
+                Promise.resolve(rest.destroyPlayer(this.guildId)).catch(() => {}),
+                new Promise((r) => setTimeout(r, 1500)),
+            ]);
+        } else if (typeof player.stop === "function") {
+            try { await player.stop(); } catch {}
         }
     }
 }

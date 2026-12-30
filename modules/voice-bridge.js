@@ -46,6 +46,16 @@ function installVoiceBridge(client) {
     const buffers = new Map();
     /** guildId -> @discordjs/voice methods object */
     const methodsByGuild = new Map();
+    /**
+     * guildId -> { state, server } — last voice credentials Discord sent us.
+     *
+     * Kept across engine handoffs (Lavalink <-> @discordjs/voice). When the bot
+     * is ALREADY in the channel, Discord answers a new op-4 join with only
+     * VOICE_STATE_UPDATE (same session_id) — no VOICE_SERVER_UPDATE. Both
+     * engines need that server packet to start networking, so the cached copy
+     * is replayed instead of waiting forever in "signalling".
+     */
+    const latest = new Map();
 
     function deliver(guildId) {
         const buf = buffers.get(guildId);
@@ -83,6 +93,11 @@ function installVoiceBridge(client) {
     const origServer = client.voice.onVoiceServer.bind(client.voice);
     client.voice.onVoiceServer = (payload) => {
         const guildId = payload.guild_id || payload.channel_id;
+        if (guildId && payload.token && payload.endpoint) {
+            const cur = latest.get(guildId) || {};
+            cur.server = { ...payload };
+            latest.set(guildId, cur);
+        }
         if (guildId && methodsByGuild.has(guildId)) {
             const buf = bufferFor(guildId);
             buf.server = payload;
@@ -109,6 +124,16 @@ function installVoiceBridge(client) {
     client.voice.onVoiceStateUpdate = (payload) => {
         const guildId = payload.guild_id || payload.channel_id;
         // Only our own voice state carries the session_id we need.
+        if (guildId && payload.user_id === client.user?.id) {
+            if (!payload.channel_id) {
+                // We actually left the channel — cached credentials are dead.
+                latest.delete(guildId);
+            } else if (payload.session_id) {
+                const cur = latest.get(guildId) || {};
+                cur.state = { ...payload };
+                latest.set(guildId, cur);
+            }
+        }
         if (guildId && methodsByGuild.has(guildId) && payload.user_id === client.user?.id) {
             const buf = bufferFor(guildId);
             buf.state = payload;
@@ -134,6 +159,13 @@ function installVoiceBridge(client) {
                         const s = client.guilds.cache.get(guildId)?.shard;
                         if (!s || s.status !== SHARD_READY) return false;
                         s.send(data);
+                        // Join (op 4 with a channel): if Discord already gave
+                        // us voice credentials for this guild, prime the new
+                        // connection right away. A handoff while still in the
+                        // channel produces no fresh VOICE_SERVER_UPDATE.
+                        if (data?.op === 4 && data?.d?.channel_id) {
+                            setTimeout(() => { try { bridge.prime(guildId); } catch {} }, 0);
+                        }
                         return true;
                     },
                     destroy: () => {
@@ -142,6 +174,33 @@ function installVoiceBridge(client) {
                     },
                 };
             };
+        },
+
+        /** Last voice credentials Discord sent for this guild (or null). */
+        getLatest(guildId) {
+            const e = latest.get(guildId);
+            if (!e?.state?.session_id || !e?.server?.token || !e?.server?.endpoint) return null;
+            return { state: { ...e.state }, server: { ...e.server } };
+        },
+
+        /**
+         * Replay cached credentials into the connection that just opened.
+         * Only when both packets are known; the real packets still win later
+         * (a fresh VOICE_SERVER_UPDATE reconfigures networking).
+         */
+        prime(guildId) {
+            const methods = methodsByGuild.get(guildId);
+            const e = latest.get(guildId);
+            if (!methods || !e?.state?.session_id || !e?.server?.token || !e?.server?.endpoint) {
+                return false;
+            }
+            try {
+                methods.onVoiceStateUpdate(e.state);
+                methods.onVoiceServerUpdate(e.server);
+                return true;
+            } catch {
+                return false;
+            }
         },
 
         /** Test/diagnostic helper: is a guild's voice handshake complete? */

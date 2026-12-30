@@ -3,6 +3,7 @@
 const { Client, Options } = require("discord.js-selfbot-v13");
 const runtimeMod = require("./runtime");
 const stateMod = require("./state");
+const fingerprint = require("./fingerprint");
 
 /**
  * Cache ceilings.
@@ -28,12 +29,20 @@ const SWEEPERS = {
     messages: { interval: 600, lifetime: 1800 },
 };
 
-function createClient() {
-    return new Client({
+function createClient(fingerprintSettings) {
+    // Fingerprint browser yang dipakai untuk login. Discord mengikat token ke
+    // browser asal token itu diambil; fingerprint bawaan library (Chrome 134 /
+    // Discord Client) membuat sesi langsung di-logout. Nilai dari Settings
+    // menang, default di modules/fingerprint.js kalau belum pernah diisi.
+    const client = new Client({
         checkUpdate: false,
         makeCache: Options.cacheWithLimits(CACHE_LIMITS),
         sweepers: SWEEPERS,
     });
+    // Setelah konstruksi: mergeDefault library menyalin field desktop client,
+    // jadi fingerprint browser diterapkan di sini supaya bisa menghapusnya.
+    fingerprint.applyToClient(client, fingerprintSettings || {});
+    return client;
 }
 
 // Re-bind safety events: voice state drops, guild/channel deletion, shard
@@ -108,6 +117,16 @@ function wireSafetyEvents(client, ctx) {
                 lastError: "Token Discord ditolak gateway (4004). Ambil token baru dari Discord lalu simpan ulang di Pengaturan → Token Bot.",
             });
         }
+    });
+    // Sesi yang di-logout Discord tampil sebagai `invalidated`, bukan 4004.
+    // Tanpa listener ini library memanggil client.destroy() diam-diam: proses
+    // tetap hidup, dashboard tetap "ready", padahal koneksi sudah mati.
+    client.on("invalidated", () => {
+        console.warn("⚠️  Sesi Discord di-invalidasi (token ditolak / logout)");
+        ctx.patch({
+            botReady: false,
+            lastError: "Sesi Discord di-invalidasi — token ditolak pada fingerprint ini. Cocokkan User-Agent di Pengaturan → Token Bot dengan browser asal token, lalu simpan ulang.",
+        });
     });
     client.on("shardResume", (shardId, replayed) => {
         console.log(`📶 WS shard resumed (shard ${shardId}, replayed ${replayed})`);

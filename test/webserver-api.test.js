@@ -468,6 +468,55 @@ test("GET /api/config reports token presence without leaking it", async () => {
     testDb.prepare("DELETE FROM settings WHERE key = 'discord_token'").run();
 });
 
+test("POST /api/fingerprint saves a preset/user-agent and GET /api/config reports it", async () => {
+    const bad = await request("POST", "/api/fingerprint", { preset: "opera" });
+    assert.equal(bad.status, 400);
+    assert.match(bad.json.error, /tidak dikenal/i);
+
+    const res = await request("POST", "/api/fingerprint", {
+        preset: "chrome",
+        userAgent: "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/160.0.0.0 Safari/537.36",
+        build: "701234",
+    });
+    assert.equal(res.status, 200);
+    assert.equal(res.json.ok, true);
+    assert.equal(res.json.applied.os, "Linux");
+    assert.equal(res.json.applied.build, 701234);
+    assert.equal(res.json.fingerprint.preset, "chrome");
+    assert.match(res.json.fingerprint.userAgent, /Chrome\/160/);
+
+    const cfgRes = await request("GET", "/api/config");
+    assert.equal(cfgRes.json.fingerprint.preset, "chrome");
+    assert.match(cfgRes.json.fingerprint.userAgent, /Linux x86_64/);
+    assert.ok(Array.isArray(cfgRes.json.fingerprintPresets) && cfgRes.json.fingerprintPresets.length >= 4);
+
+    // Clean up: other tests expect the default fingerprint.
+    testDb.prepare("DELETE FROM settings WHERE key IN ('discord_fingerprint','discord_user_agent','discord_build')").run();
+});
+
+// Regression for "Failed to fetch" when saving a token: the restart hook ran
+// synchronously after res.json(), so the process could exit while the client
+// was still reading the body. The hook must fire only after the response has
+// been fully flushed.
+test("restart hook fires only after the response body is fully sent", async () => {
+    const fpMod = require("../modules/fingerprint");
+    let hookCalls = 0;
+    ctx.onBotTokenChanged = () => { hookCalls++; };
+
+    // Real HTTP round-trip: the body must arrive intact and the hook must be
+    // called exactly once, after the client got its complete JSON.
+    const res = await request("POST", "/api/fingerprint", { preset: "chrome" });
+    assert.equal(res.status, 200);
+    assert.equal(res.json.ok, true);
+
+    // Give the finish/close/setImmediate chain a tick to run.
+    await new Promise((r) => setTimeout(r, 50));
+    assert.equal(hookCalls, 1, "restart hook fires exactly once, after flush");
+
+    delete ctx.onBotTokenChanged;
+    testDb.prepare("DELETE FROM settings WHERE key IN ('discord_fingerprint','discord_user_agent','discord_build')").run();
+});
+
 // Regression: the player snapshot's own `lastError` must not overwrite the
 // system error channel. A dead Discord token used to be invisible because
 // GET /api/state spread the player snapshot last, replacing State.lastError

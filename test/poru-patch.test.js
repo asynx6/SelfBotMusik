@@ -10,6 +10,9 @@ const {
     REST_OLD, REST_NEW,
     PLAYER_OLD, PLAYER_NEW,
     PLAYER_UNKNOWN_OLD, PLAYER_UNKNOWN_NEW,
+    NODE_CLOSE_OLD, NODE_CLOSE_NEW,
+    NODE_DISCONNECT_OLD, NODE_DISCONNECT_NEW,
+    NODE_CLOSE_DOUBLE_OLD, NODE_CLOSE_DOUBLE_NEW,
 } = require("../scripts/patch-poru");
 
 test("patch-poru: content-type check is idempotent", (t) => {
@@ -54,4 +57,50 @@ test("patch-poru: plugin events are ignored instead of throwing, and patching tw
         (fs.readFileSync(file, "utf8").match(/Ignore events this Poru build/g) || []).length,
         1
     );
+});
+
+test("patch-poru: Node auto-reconnect is disabled (close never schedules reconnect)", (t) => {
+    const dir = t.tempDir || fs.mkdtempSync(path.join(os.tmpdir(), "poru-"));
+    const file = path.join(dir, "Node.js");
+    fs.writeFileSync(file, `class N { async close(event) {\n${NODE_CLOSE_OLD}\n    } }`);
+
+    patch(file, NODE_CLOSE_OLD, NODE_CLOSE_NEW, "test-node-close", "sbm: auto-reconnect disabled");
+    const patched = fs.readFileSync(file, "utf8");
+    assert.doesNotMatch(patched, /await this\.reconnect\(\)/);
+    assert.match(patched, /sbm: auto-reconnect disabled/);
+
+    // Idempotent.
+    patch(file, NODE_CLOSE_OLD, NODE_CLOSE_NEW, "test-node-close", "sbm: auto-reconnect disabled");
+    assert.equal((fs.readFileSync(file, "utf8").match(/sbm: auto-reconnect disabled/g) || []).length, 1);
+});
+
+test("patch-poru: disconnect closes a socket that never finished opening (no ghost ready)", (t) => {
+    const dir = t.tempDir || fs.mkdtempSync(path.join(os.tmpdir(), "poru-"));
+    const file = path.join(dir, "Node.js");
+    fs.writeFileSync(file, `class N {\n${NODE_DISCONNECT_OLD}\n}`);
+
+    patch(file, NODE_DISCONNECT_OLD, NODE_DISCONNECT_NEW, "test-node-disconnect", "sbm: always close the socket");
+    const patched = fs.readFileSync(file, "utf8");
+    assert.doesNotMatch(patched, /if \(!this\.isConnected\)\s*\n\s*return;/);
+    assert.doesNotMatch(patched, /autoMoveNode/);
+    assert.match(patched, /this\.ws\.removeAllListeners\(\)/);
+    assert.match(patched, /this\.poru\.nodes\.delete\(this\.options\.name\)/);
+
+    patch(file, NODE_DISCONNECT_OLD, NODE_DISCONNECT_NEW, "test-node-disconnect", "sbm: always close the socket");
+    assert.equal((fs.readFileSync(file, "utf8").match(/sbm: always close the socket/g) || []).length, 1);
+});
+
+test("patch-poru: close passes the close code and emits nodeDisconnect once", (t) => {
+    const dir = t.tempDir || fs.mkdtempSync(path.join(os.tmpdir(), "poru-"));
+    const file = path.join(dir, "Node.js");
+    fs.writeFileSync(file, `class N { async close(event) {\n${NODE_CLOSE_DOUBLE_OLD}\n} }`);
+
+    patch(file, NODE_CLOSE_DOUBLE_OLD, NODE_CLOSE_DOUBLE_NEW, "test-close-double", "disconnect() already emitted nodeDisconnect");
+    const patched = fs.readFileSync(file, "utf8");
+    assert.match(patched, /await this\.disconnect\(event\)/);
+    assert.equal((patched.match(/this\.poru\.emit\("nodeDisconnect"/g) || []).length, 0, "no second emit in close()");
+    assert.match(patched, /sbm: auto-reconnect disabled/, "marker for the reconnect patch stays intact");
+
+    patch(file, NODE_CLOSE_DOUBLE_OLD, NODE_CLOSE_DOUBLE_NEW, "test-close-double", "disconnect() already emitted nodeDisconnect");
+    assert.equal((fs.readFileSync(file, "utf8").match(/disconnect\(\) already emitted nodeDisconnect/g) || []).length, 1);
 });

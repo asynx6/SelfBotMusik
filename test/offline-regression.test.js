@@ -122,3 +122,41 @@ test("LavalinkEngine fails loudly instead of reporting success with no audio", a
         /tidak bisa|encoded|playable/i
     );
 });
+
+test("a downloaded track that stalls through Lavalink falls back to LocalEngine instead of skipping", async () => {
+    const dir = tempLibrary();
+    fs.writeFileSync(path.join(dir, "library", "1.webm"), "audio bytes");
+
+    class SilentLavalink extends FakeEngine {
+        constructor() { super("lavalink"); }
+        getPositionMs() { return 0; }
+    }
+    class PlayingLocal extends FakeEngine {
+        constructor() { super("local"); }
+        getPositionMs() { return 1500; }
+    }
+
+    let local = null;
+    const controller = new PlayerController({
+        dataDir: dir,
+        // Local node so the downloaded track starts on Lavalink (stream URL).
+        isLavalinkReady: () => true,
+        isLocalLavalink: () => true,
+        createLocalEngine: () => (local = new PlayingLocal()),
+        createLavalinkEngine: () => new SilentLavalink(),
+    });
+    controller.constructor.STALL_TIMEOUT_MS = 250;
+
+    await controller.enqueue([{ id: 1, title: "Offline", file_path: "1.webm" }], "u");
+    assert.equal(controller.currentEngineType, "lavalink");
+
+    await new Promise((r) => setTimeout(r, 1400));
+
+    assert.equal(controller.currentEngineType, "local", "a stalled local file must move to LocalEngine");
+    assert.ok(local?.played, "LocalEngine must receive the file");
+    assert.equal(controller.currentError, null, "successful fallback clears the banner");
+    controller.constructor.STALL_TIMEOUT_MS = 15000;
+    await controller.destroy();
+
+    fs.rmSync(dir, { recursive: true, force: true });
+});

@@ -1,10 +1,33 @@
 import React, { useState, useEffect } from "react";
-import { Settings as SettingsIcon, Save, Radio, Power, KeyRound, LogOut } from "lucide-react";
+import {
+  Settings as SettingsIcon,
+  Save,
+  Radio,
+  Power,
+  KeyRound,
+  LogOut,
+  Wifi,
+  Server,
+  SlidersHorizontal,
+  Shield,
+  Fingerprint,
+} from "lucide-react";
 import { api } from "../services/api";
 import { usePlayer } from "../context/PlayerContext";
 
+// One page per concern instead of a single long scroll. State lives in the
+// parent so switching tabs never discards an unsaved form.
+const TABS = [
+  { id: "koneksi", label: "Koneksi", icon: Wifi },
+  { id: "lavalink", label: "Lavalink", icon: Server },
+  { id: "token", label: "Token Bot", icon: Fingerprint },
+  { id: "fitur", label: "Fitur", icon: SlidersHorizontal },
+  { id: "keamanan", label: "Keamanan", icon: Shield },
+];
+
 export default function SettingsView({ onNotification }) {
   const { state } = usePlayer();
+  const [tab, setTab] = useState("koneksi");
   const [config, setConfig] = useState({
     guildId: "",
     channelId: "",
@@ -16,8 +39,8 @@ export default function SettingsView({ onNotification }) {
     loudnessLeveling: true,
   });
 
-  const [loading, setLoading] = useState(true);
   const [savingPrefs, setSavingPrefs] = useState(false);
+  const [savingFitur, setSavingFitur] = useState(false);
   const [savingLavalink, setSavingLavalink] = useState(false);
   const [currentPw, setCurrentPw] = useState("");
   const [newPw, setNewPw] = useState("");
@@ -26,32 +49,68 @@ export default function SettingsView({ onNotification }) {
   const [botToken, setBotToken] = useState("");
   const [savingToken, setSavingToken] = useState(false);
   const [tokenInfo, setTokenInfo] = useState({ username: null, pendingRestart: false });
+  const [fingerprint, setFingerprint] = useState({ preset: "chrome", userAgent: "", build: "" });
+  const [savingFingerprint, setSavingFingerprint] = useState(false);
 
   useEffect(() => {
     api.getConfig()
-      .then((data) => setConfig((prev) => ({ ...prev, ...data })))
-      .catch((e) => onNotification?.("error", e.message))
-      .finally(() => setLoading(false));
+      .then((data) => {
+        setConfig((prev) => ({ ...prev, ...data }));
+        if (data.fingerprint) setFingerprint(data.fingerprint);
+      })
+      .catch((e) => onNotification?.("error", e.message));
   }, []);
+
+  const handleSaveFingerprint = async (e) => {
+    e?.preventDefault();
+    setSavingFingerprint(true);
+    try {
+      const res = await api.saveFingerprint(fingerprint);
+      setFingerprint(res.fingerprint);
+      onNotification?.(
+        "success",
+        `Fingerprint disimpan (${res.applied?.browser} ${res.applied?.browserVersion}). Bot restart untuk login ulang…`
+      );
+    } catch (err) {
+      onNotification?.("error", err.message);
+    } finally {
+      setSavingFingerprint(false);
+    }
+  };
 
   const handleSave = async (e) => {
     e.preventDefault();
     setSavingPrefs(true);
     try {
-      // Preferences never include Lavalink fields. Saving one must not cycle
+      // Koneksi never includes Lavalink fields. Saving one must not cycle
       // the node and kill playback (the old combined button did exactly that).
       const res = await api.saveSettings({
         guildId: config.guildId,
         channelId: config.channelId,
-        chatRequestsEnabled: config.chatRequestsEnabled,
-        loudnessLeveling: config.loudnessLeveling,
       });
       setConfig((prev) => ({ ...prev, ...(res.config || {}), lavaPass: "" }));
-      onNotification?.("success", "Preferensi berhasil disimpan");
+      onNotification?.("success", "Koneksi berhasil disimpan");
     } catch (err) {
       onNotification?.("error", err.message);
     } finally {
       setSavingPrefs(false);
+    }
+  };
+
+  const handleSaveFitur = async (e) => {
+    e.preventDefault();
+    setSavingFitur(true);
+    try {
+      const res = await api.saveSettings({
+        chatRequestsEnabled: config.chatRequestsEnabled,
+        loudnessLeveling: config.loudnessLeveling,
+      });
+      setConfig((prev) => ({ ...prev, ...(res.config || {}), lavaPass: "" }));
+      onNotification?.("success", "Fitur berhasil disimpan");
+    } catch (err) {
+      onNotification?.("error", err.message);
+    } finally {
+      setSavingFitur(false);
     }
   };
 
@@ -183,14 +242,19 @@ export default function SettingsView({ onNotification }) {
   const lavaTarget = config.lavaHost
     ? `${config.lavaHost}:${config.lavaPort || 2333}`
     : "host belum diisi";
+  // Which node actually answered `op: "ready"` — the user's own or a failover.
+  const activeNode = state?.activeNode || "";
+  const usingFallback = lavaConnected && activeNode && activeNode !== lavaTarget;
 
   const lavaStatus = lavaConnected
     ? {
-        color: "var(--success)",
-        background: "rgba(0, 200, 83, 0.10)",
-        border: "rgba(0, 200, 83, 0.35)",
-        title: "Lavalink terhubung",
-        detail: `Node ${lavaTarget} aktif. Lagu online dapat diputar.`,
+        color: usingFallback ? "var(--accent)" : "var(--success)",
+        background: usingFallback ? "rgba(255, 107, 0, 0.10)" : "rgba(0, 200, 83, 0.10)",
+        border: usingFallback ? "rgba(255, 107, 0, 0.35)" : "rgba(0, 200, 83, 0.35)",
+        title: usingFallback ? "Lavalink terhubung (node cadangan)" : "Lavalink terhubung",
+        detail: usingFallback
+          ? `Node ${lavaTarget} tidak merespons — dipakai node cadangan ${activeNode}. Lagu online tetap dapat diputar.`
+          : `Node ${lavaTarget} aktif. Lagu online dapat diputar.`,
       }
     : lavaConfigured
       ? {
@@ -208,9 +272,21 @@ export default function SettingsView({ onNotification }) {
           detail: "Isi host dan password di bawah lalu Simpan Lavalink. Mode offline tetap tersedia.",
         };
 
+  const primaryBtn = {
+    padding: "10px 18px",
+    background: "var(--accent)",
+    color: "#fff",
+    borderRadius: "var(--radius-sm)",
+    fontWeight: 700,
+    fontSize: 13,
+    display: "flex",
+    alignItems: "center",
+    gap: 8,
+  };
+
   return (
     <div className="page-body" style={{ maxWidth: 680 }}>
-      <div style={{ display: "flex", alignItems: "center", gap: 14, marginBottom: 24 }}>
+      <div style={{ display: "flex", alignItems: "center", gap: 14, marginBottom: 20 }}>
         <div style={{
           width: 52,
           height: 52,
@@ -230,68 +306,111 @@ export default function SettingsView({ onNotification }) {
         </div>
       </div>
 
-      {/* Voice Channel Actions */}
-      <div style={{ display: "flex", gap: 12, marginBottom: 32 }}>
-        <button
-          onClick={handleConnect}
-          style={{
-            padding: "10px 20px",
-            background: "var(--accent)",
-            color: "#fff",
-            borderRadius: "var(--radius-sm)",
-            fontWeight: 600,
-            display: "flex",
-            alignItems: "center",
-            gap: 8,
-          }}
-        >
-          <Radio size={16} /> Hubungkan ke Voice
-        </button>
-
-        <button
-          onClick={handleDisconnect}
-          style={{
-            padding: "10px 20px",
-            background: "var(--bg-secondary)",
-            border: "1px solid var(--border)",
-            borderRadius: "var(--radius-sm)",
-            color: "var(--error)",
-            fontSize: 13,
-            display: "flex",
-            alignItems: "center",
-            gap: 8,
-          }}
-        >
-          <Power size={16} /> Putuskan Voice
-        </button>
+      {/* Sub-tab navigation */}
+      <div
+        role="tablist"
+        style={{
+          display: "flex",
+          gap: 6,
+          flexWrap: "wrap",
+          borderBottom: "1px solid var(--border)",
+          marginBottom: 24,
+        }}
+      >
+        {TABS.map((t) => {
+          const Icon = t.icon;
+          const active = tab === t.id;
+          return (
+            <button
+              key={t.id}
+              role="tab"
+              aria-selected={active}
+              onClick={() => setTab(t.id)}
+              style={{
+                display: "flex",
+                alignItems: "center",
+                gap: 7,
+                padding: "10px 14px",
+                fontSize: 13,
+                fontWeight: active ? 700 : 500,
+                color: active ? "var(--accent)" : "var(--fg-secondary)",
+                borderBottom: active ? "2px solid var(--accent)" : "2px solid transparent",
+                marginBottom: -1,
+              }}
+            >
+              <Icon size={15} /> {t.label}
+            </button>
+          );
+        })}
       </div>
 
-      {/* Two independent save buttons: preferences never touch the Lavalink
-          node, so a chat-toggle save cannot stop playback mid-song. */}
-      <div style={{ display: "flex", flexDirection: "column", gap: 20 }}>
-        <div>
-          <label style={{ display: "block", fontSize: 13, fontWeight: 600, marginBottom: 6 }}>Guild ID (Discord Server)</label>
-          <input
-            type="text"
-            value={config.guildId}
-            onChange={(e) => setConfig({ ...config, guildId: e.target.value })}
-            placeholder="Contoh: 924715578151796767"
-            style={{ width: "100%" }}
-          />
-        </div>
+      {/* ---------------- Koneksi ---------------- */}
+      {tab === "koneksi" && (
+        <div style={{ display: "flex", flexDirection: "column", gap: 20 }}>
+          <div style={{ display: "flex", gap: 12 }}>
+            <button onClick={handleConnect} style={{ ...primaryBtn, padding: "10px 20px", fontWeight: 600 }}>
+              <Radio size={16} /> Hubungkan ke Voice
+            </button>
+            <button
+              onClick={handleDisconnect}
+              style={{
+                padding: "10px 20px",
+                background: "var(--bg-secondary)",
+                border: "1px solid var(--border)",
+                borderRadius: "var(--radius-sm)",
+                color: "var(--error)",
+                fontSize: 13,
+                display: "flex",
+                alignItems: "center",
+                gap: 8,
+              }}
+            >
+              <Power size={16} /> Putuskan Voice
+            </button>
+          </div>
 
-        <div>
-          <label style={{ display: "block", fontSize: 13, fontWeight: 600, marginBottom: 6 }}>Voice Channel ID</label>
-          <input
-            type="text"
-            value={config.channelId}
-            onChange={(e) => setConfig({ ...config, channelId: e.target.value })}
-            placeholder="Contoh: 1500358290918473748"
-            style={{ width: "100%" }}
-          />
-        </div>
+          <form onSubmit={handleSave} style={{ display: "flex", flexDirection: "column", gap: 20 }}>
+            <div>
+              <label style={{ display: "block", fontSize: 13, fontWeight: 600, marginBottom: 6 }}>Guild ID (Discord Server)</label>
+              <input
+                type="text"
+                value={config.guildId}
+                onChange={(e) => setConfig({ ...config, guildId: e.target.value })}
+                placeholder="Contoh: 924715578151796767"
+                style={{ width: "100%" }}
+              />
+            </div>
 
-        <div style={{ borderTop: "1px solid var(--border)", paddingTop: 20 }}>
+            <div>
+              <label style={{ display: "block", fontSize: 13, fontWeight: 600, marginBottom: 6 }}>Voice Channel ID</label>
+              <input
+                type="text"
+                value={config.channelId}
+                onChange={(e) => setConfig({ ...config, channelId: e.target.value })}
+                placeholder="Contoh: 1500358290918473748"
+                style={{ width: "100%" }}
+              />
+            </div>
+
+            <div>
+              <button
+                type="submit"
+                disabled={savingPrefs}
+                style={{ ...primaryBtn, padding: "12px 28px", opacity: savingPrefs ? 0.6 : 1 }}
+              >
+                <Save size={18} /> {savingPrefs ? "Menyimpan…" : "Simpan Koneksi"}
+              </button>
+              <p style={{ color: "var(--fg-muted)", fontSize: 11.5, marginTop: 8 }}>
+                Hanya mengubah guild / channel — tidak menyentuh Lavalink dan aman disimpan saat lagu sedang diputar.
+              </p>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* ---------------- Lavalink ---------------- */}
+      {tab === "lavalink" && (
+        <form onSubmit={handleSaveLavalink}>
           <h2 style={{ fontSize: 16, fontWeight: 700, marginBottom: 14 }}>Konfigurasi Lavalink Node</h2>
 
           <div
@@ -374,8 +493,7 @@ export default function SettingsView({ onNotification }) {
 
           <div style={{ marginTop: 14 }}>
             <button
-              type="button"
-              onClick={handleSaveLavalink}
+              type="submit"
               disabled={savingLavalink}
               style={{
                 padding: "10px 20px",
@@ -398,10 +516,147 @@ export default function SettingsView({ onNotification }) {
               menyimpan tanpa perubahan tidak mengganggu pemutaran.
             </p>
           </div>
-        </div>
+        </form>
+      )}
 
-        <div style={{ borderTop: "1px solid var(--border)", paddingTop: 20 }}>
-          <h2 style={{ fontSize: 16, fontWeight: 700, marginBottom: 14 }}>Fitur Tambahan</h2>
+      {/* ---------------- Token Bot ---------------- */}
+      {tab === "token" && (
+        <div>
+          <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 6 }}>
+            <KeyRound size={18} color="var(--accent)" />
+            <h2 style={{ fontSize: 16, fontWeight: 700 }}>Token Bot Discord</h2>
+          </div>
+          <p style={{ color: "var(--fg-secondary)", fontSize: 12.5, lineHeight: 1.6, marginBottom: 14 }}>
+            Token akun Discord (user token, bukan bot token) yang dipakai bot untuk login.
+            Token disimpan di server dan tidak pernah dikirim balik ke browser.
+          </p>
+
+          <div style={{
+            display: "flex", alignItems: "flex-start", gap: 10,
+            padding: "10px 12px", marginBottom: 14,
+            borderRadius: "var(--radius-sm)",
+            border: `1px solid ${config.hasBotToken ? "rgba(0, 200, 83, 0.35)" : "rgba(255, 59, 48, 0.35)"}`,
+            background: config.hasBotToken ? "rgba(0, 200, 83, 0.10)" : "rgba(255, 59, 48, 0.10)",
+          }}>
+            <span aria-hidden="true" style={{
+              width: 8, height: 8, borderRadius: "50%", marginTop: 6, flexShrink: 0,
+              background: config.hasBotToken ? "var(--success)" : "var(--error)",
+            }} />
+            <div style={{ minWidth: 0 }}>
+              <div style={{ fontSize: 13, fontWeight: 600 }}>
+                {config.hasBotToken
+                  ? `Token tersimpan${config.botTokenSource === "ui" ? " (dari dashboard)" : " (dari .env)"}`
+                  : "Token Discord belum diisi"}
+              </div>
+              <div style={{ fontSize: 12, color: "var(--fg-secondary)", lineHeight: 1.5 }}>
+                {tokenInfo.pendingRestart
+                  ? "Bot sedang restart untuk memakai token baru — tunggu beberapa detik lalu muat ulang halaman ini."
+                  : config.hasBotToken
+                    ? "Ganti token di bawah hanya jika token lama sudah tidak valid."
+                    : "Isi token agar bot bisa login ke Discord."}
+              </div>
+            </div>
+          </div>
+
+          <form onSubmit={handleSaveBotToken} style={{ display: "grid", gap: 10, maxWidth: 420 }}>
+            <input
+              type="password"
+              value={botToken}
+              onChange={(e) => setBotToken(e.target.value)}
+              placeholder="Tempel token Discord di sini"
+              autoComplete="off"
+              spellCheck={false}
+              style={{ width: "100%" }}
+            />
+            <div style={{ display: "flex", gap: 10, flexWrap: "wrap" }}>
+              <button
+                type="submit"
+                disabled={savingToken}
+                style={{ ...primaryBtn, opacity: savingToken ? 0.6 : 1 }}
+              >
+                <Save size={16} /> {savingToken ? "Memeriksa…" : "Simpan Token"}
+              </button>
+              {config.botTokenSource === "ui" && (
+                <button
+                  type="button"
+                  onClick={handleClearBotToken}
+                  disabled={savingToken}
+                  style={{
+                    padding: "10px 18px",
+                    background: "transparent",
+                    border: "1px solid var(--border)",
+                    color: "var(--fg-secondary)",
+                    borderRadius: "var(--radius-sm)",
+                    fontWeight: 600,
+                    fontSize: 13,
+                    opacity: savingToken ? 0.6 : 1,
+                  }}
+                >
+                  Hapus Token Tersimpan
+                </button>
+              )}
+            </div>
+            <p style={{ color: "var(--fg-muted)", fontSize: 11.5 }}>
+              Token diperiksa ke Discord dulu sebelum disimpan. Setelah valid, bot restart otomatis.
+            </p>
+          </form>
+
+          {/* Fingerprint browser: Discord mengikat token ke browser asal token
+              diambil. Preset dipilih sesuai browser, atau tempel User-Agent asli
+              (navigator.userAgent di console browser itu). */}
+          <form onSubmit={handleSaveFingerprint} style={{ marginTop: 20, paddingTop: 16, borderTop: "1px solid var(--border)" }}>
+            <h3 style={{ fontSize: 14, fontWeight: 700, marginBottom: 6 }}>Fingerprint Browser (anti logout)</h3>
+            <p style={{ color: "var(--fg-secondary)", fontSize: 12.5, lineHeight: 1.6, marginBottom: 12 }}>
+              Discord memutus sesi kalau bot tidak terlihat seperti browser asal token. Pilih browser
+              yang kamu pakai untuk menyalin token, atau tempel <code>navigator.userAgent</code> aslinya.
+            </p>
+            <div style={{ display: "grid", gap: 10, maxWidth: 520 }}>
+              <div>
+                <label style={{ display: "block", fontSize: 12.5, fontWeight: 600, marginBottom: 5 }}>Browser</label>
+                <select
+                  value={fingerprint.preset || "chrome"}
+                  onChange={(e) => setFingerprint({ ...fingerprint, preset: e.target.value })}
+                  style={{ width: "100%" }}
+                >
+                  {(config.fingerprintPresets || []).map((p) => (
+                    <option key={p.key} value={p.key}>{p.label}</option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label style={{ display: "block", fontSize: 12.5, fontWeight: 600, marginBottom: 5 }}>
+                  User-Agent (opsional — menimpa preset)
+                </label>
+                <input
+                  type="text"
+                  value={fingerprint.userAgent || ""}
+                  onChange={(e) => setFingerprint({ ...fingerprint, userAgent: e.target.value })}
+                  placeholder="Tempel navigator.userAgent dari browser asal token"
+                  spellCheck={false}
+                  style={{ width: "100%" }}
+                />
+              </div>
+              <div style={{ display: "flex", gap: 10, flexWrap: "wrap" }}>
+                <button
+                  type="submit"
+                  disabled={savingFingerprint}
+                  style={{ ...primaryBtn, opacity: savingFingerprint ? 0.6 : 1 }}
+                >
+                  <Save size={16} /> {savingFingerprint ? "Menyimpan…" : "Simpan Fingerprint"}
+                </button>
+              </div>
+              <p style={{ color: "var(--fg-muted)", fontSize: 11.5 }}>
+                Menyimpan fingerprint ikut me-restart bot, sama seperti ganti token.
+              </p>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* ---------------- Fitur ---------------- */}
+      {tab === "fitur" && (
+        <form onSubmit={handleSaveFitur} style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+          <h2 style={{ fontSize: 16, fontWeight: 700 }}>Fitur Tambahan</h2>
           <label style={{ display: "flex", alignItems: "flex-start", gap: 10, cursor: "pointer", fontSize: 13 }}>
             <input
               type="checkbox"
@@ -417,7 +672,7 @@ export default function SettingsView({ onNotification }) {
             </div>
           </label>
 
-          <label style={{ display: "flex", alignItems: "flex-start", gap: 10, cursor: "pointer", fontSize: 13, marginTop: 14 }}>
+          <label style={{ display: "flex", alignItems: "flex-start", gap: 10, cursor: "pointer", fontSize: 13 }}>
             <input
               type="checkbox"
               checked={config.loudnessLeveling}
@@ -432,108 +687,65 @@ export default function SettingsView({ onNotification }) {
               </div>
             </div>
           </label>
-        </div>
 
-        <div style={{ marginTop: 12 }}>
-          <button
-            type="button"
-            onClick={handleSave}
-            disabled={savingPrefs}
-            style={{
-              padding: "12px 28px",
-              background: "var(--accent)",
-              color: "#fff",
-              borderRadius: "var(--radius-sm)",
-              fontWeight: 700,
-              display: "flex",
-              alignItems: "center",
-              gap: 8,
-              opacity: savingPrefs ? 0.6 : 1,
-            }}
-          >
-            <Save size={18} /> {savingPrefs ? "Menyimpan…" : "Simpan Preferensi"}
-          </button>
-          <p style={{ color: "var(--fg-muted)", fontSize: 11.5, marginTop: 8 }}>
-            Preferensi (termasuk request via chat Discord) tidak menyentuh Lavalink dan aman
-            disimpan saat lagu sedang diputar.
-          </p>
-        </div>
-      </div>
-
-      {/* Discord bot token. Kept outside the main save button: it restarts the
-          process after a successful save, which is a different action from
-          saving preferences. */}
-      <section style={{ borderTop: "1px solid var(--border)", marginTop: 30, paddingTop: 24 }}>
-        <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 6 }}>
-          <KeyRound size={18} color="var(--accent)" />
-          <h2 style={{ fontSize: 16, fontWeight: 700 }}>Token Bot Discord</h2>
-        </div>
-        <p style={{ color: "var(--fg-secondary)", fontSize: 12.5, lineHeight: 1.6, marginBottom: 14 }}>
-          Token akun Discord (user token, bukan bot token) yang dipakai bot untuk login.
-          Token disimpan di server dan tidak pernah dikirim balik ke browser.
-        </p>
-
-        <div style={{
-          display: "flex", alignItems: "flex-start", gap: 10,
-          padding: "10px 12px", marginBottom: 14,
-          borderRadius: "var(--radius-sm)",
-          border: `1px solid ${config.hasBotToken ? "rgba(0, 200, 83, 0.35)" : "rgba(255, 59, 48, 0.35)"}`,
-          background: config.hasBotToken ? "rgba(0, 200, 83, 0.10)" : "rgba(255, 59, 48, 0.10)",
-        }}>
-          <span aria-hidden="true" style={{
-            width: 8, height: 8, borderRadius: "50%", marginTop: 6, flexShrink: 0,
-            background: config.hasBotToken ? "var(--success)" : "var(--error)",
-          }} />
-          <div style={{ minWidth: 0 }}>
-            <div style={{ fontSize: 13, fontWeight: 600 }}>
-              {config.hasBotToken
-                ? `Token tersimpan${config.botTokenSource === "ui" ? " (dari dashboard)" : " (dari .env)"}`
-                : "Token Discord belum diisi"}
-            </div>
-            <div style={{ fontSize: 12, color: "var(--fg-secondary)", lineHeight: 1.5 }}>
-              {tokenInfo.pendingRestart
-                ? "Bot sedang restart untuk memakai token baru — tunggu beberapa detik lalu muat ulang halaman ini."
-                : config.hasBotToken
-                  ? "Ganti token di bawah hanya jika token lama sudah tidak valid."
-                  : "Isi token agar bot bisa login ke Discord."}
-            </div>
-          </div>
-        </div>
-
-        <form onSubmit={handleSaveBotToken} style={{ display: "grid", gap: 10, maxWidth: 420 }}>
-          <input
-            type="password"
-            value={botToken}
-            onChange={(e) => setBotToken(e.target.value)}
-            placeholder="Tempel token Discord di sini"
-            autoComplete="off"
-            spellCheck={false}
-            style={{ width: "100%" }}
-          />
-          <div style={{ display: "flex", gap: 10, flexWrap: "wrap" }}>
+          <div>
             <button
               type="submit"
-              disabled={savingToken}
-              style={{
-                padding: "10px 18px",
-                background: "var(--accent)",
-                color: "#fff",
-                borderRadius: "var(--radius-sm)",
-                fontWeight: 700,
-                fontSize: 13,
-                display: "flex",
-                alignItems: "center",
-                gap: 8,
-                opacity: savingToken ? 0.6 : 1,
-              }}
+              disabled={savingFitur}
+              style={{ ...primaryBtn, padding: "12px 28px", opacity: savingFitur ? 0.6 : 1 }}
             >
-              <Save size={16} /> {savingToken ? "Memeriksa…" : "Simpan Token"}
+              <Save size={18} /> {savingFitur ? "Menyimpan…" : "Simpan Fitur"}
             </button>
-            {config.botTokenSource === "ui" && (
+            <p style={{ color: "var(--fg-muted)", fontSize: 11.5, marginTop: 8 }}>
+              Tidak menyentuh Lavalink dan aman disimpan saat lagu sedang diputar.
+            </p>
+          </div>
+        </form>
+      )}
+
+      {/* ---------------- Keamanan ---------------- */}
+      {tab === "keamanan" && (
+        <div>
+          <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 6 }}>
+            <KeyRound size={18} color="var(--accent)" />
+            <h2 style={{ fontSize: 16, fontWeight: 700 }}>Keamanan Akun</h2>
+          </div>
+          <p style={{ color: "var(--fg-secondary)", fontSize: 12.5, lineHeight: 1.6, marginBottom: 16 }}>
+            Ganti kata sandi dashboard. Sesi yang sedang aktif tetap berjalan sampai cookie-nya kedaluwarsa.
+          </p>
+
+          <form onSubmit={handleChangePassword} style={{ display: "grid", gap: 10, maxWidth: 360 }}>
+            <input
+              type="password"
+              value={currentPw}
+              onChange={(e) => setCurrentPw(e.target.value)}
+              placeholder="Kata sandi saat ini"
+              autoComplete="current-password"
+              style={pwFieldStyle}
+            />
+            <input
+              type="password"
+              value={newPw}
+              onChange={(e) => setNewPw(e.target.value)}
+              placeholder="Kata sandi baru (min. 4 karakter)"
+              autoComplete="new-password"
+              style={pwFieldStyle}
+            />
+            <input
+              type="password"
+              value={confirmPw}
+              onChange={(e) => setConfirmPw(e.target.value)}
+              placeholder="Ulangi kata sandi baru"
+              autoComplete="new-password"
+              style={pwFieldStyle}
+            />
+            <div style={{ display: "flex", gap: 10, marginTop: 4, flexWrap: "wrap" }}>
+              <button type="submit" disabled={pwBusy} style={{ ...primaryBtn, opacity: pwBusy ? 0.6 : 1 }}>
+                <KeyRound size={16} /> {pwBusy ? "Menyimpan…" : "Ganti Password"}
+              </button>
               <button
                 type="button"
-                onClick={handleClearBotToken}
-                disabled={savingToken}
+                onClick={handleLogout}
                 style={{
                   padding: "10px 18px",
                   background: "transparent",
@@ -542,95 +754,17 @@ export default function SettingsView({ onNotification }) {
                   borderRadius: "var(--radius-sm)",
                   fontWeight: 600,
                   fontSize: 13,
-                  opacity: savingToken ? 0.6 : 1,
+                  display: "flex",
+                  alignItems: "center",
+                  gap: 8,
                 }}
               >
-                Hapus Token Tersimpan
+                <LogOut size={16} /> Keluar
               </button>
-            )}
-          </div>
-          <p style={{ color: "var(--fg-muted)", fontSize: 11.5 }}>
-            Token diperiksa ke Discord dulu sebelum disimpan. Setelah valid, bot restart otomatis.
-          </p>
-        </form>
-      </section>
-
-      {/* Account security. Kept outside the settings block above so these
-          fields cannot submit — or be submitted by — the bot configuration. */}
-      <section style={{ borderTop: "1px solid var(--border)", marginTop: 30, paddingTop: 24 }}>
-        <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 6 }}>
-          <KeyRound size={18} color="var(--accent)" />
-          <h2 style={{ fontSize: 16, fontWeight: 700 }}>Keamanan Akun</h2>
+            </div>
+          </form>
         </div>
-        <p style={{ color: "var(--fg-secondary)", fontSize: 12.5, lineHeight: 1.6, marginBottom: 16 }}>
-          Ganti kata sandi dashboard. Sesi yang sedang aktif tetap berjalan sampai cookie-nya kedaluwarsa.
-        </p>
-
-        <form onSubmit={handleChangePassword} style={{ display: "grid", gap: 10, maxWidth: 360 }}>
-          <input
-            type="password"
-            value={currentPw}
-            onChange={(e) => setCurrentPw(e.target.value)}
-            placeholder="Kata sandi saat ini"
-            autoComplete="current-password"
-            style={pwFieldStyle}
-          />
-          <input
-            type="password"
-            value={newPw}
-            onChange={(e) => setNewPw(e.target.value)}
-            placeholder="Kata sandi baru (min. 4 karakter)"
-            autoComplete="new-password"
-            style={pwFieldStyle}
-          />
-          <input
-            type="password"
-            value={confirmPw}
-            onChange={(e) => setConfirmPw(e.target.value)}
-            placeholder="Ulangi kata sandi baru"
-            autoComplete="new-password"
-            style={pwFieldStyle}
-          />
-          <div style={{ display: "flex", gap: 10, marginTop: 4, flexWrap: "wrap" }}>
-            <button
-              type="submit"
-              disabled={pwBusy}
-              style={{
-                padding: "10px 18px",
-                background: "var(--accent)",
-                color: "#fff",
-                borderRadius: "var(--radius-sm)",
-                fontWeight: 700,
-                fontSize: 13,
-                display: "flex",
-                alignItems: "center",
-                gap: 8,
-                opacity: pwBusy ? 0.6 : 1,
-              }}
-            >
-              <KeyRound size={16} /> {pwBusy ? "Menyimpan…" : "Ganti Password"}
-            </button>
-            <button
-              type="button"
-              onClick={handleLogout}
-              style={{
-                padding: "10px 18px",
-                background: "transparent",
-                border: "1px solid var(--border)",
-                color: "var(--fg-secondary)",
-                borderRadius: "var(--radius-sm)",
-                fontWeight: 600,
-                fontSize: 13,
-                display: "flex",
-                alignItems: "center",
-                gap: 8,
-              }}
-            >
-              <LogOut size={16} /> Keluar
-            </button>
-          </div>
-        </form>
-      </section>
+      )}
     </div>
   );
 }

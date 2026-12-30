@@ -112,6 +112,9 @@ test("a Lavalink session is sticky: a downloaded track does not force a handoff"
     const { controller, engines } = harness({
         dataDir: dir,
         isLavalinkReady: () => true,
+        // Local node: it can stream /api/stream/:id, so the local file rides
+        // the same Lavalink session.
+        isLocalLavalink: () => true,
     });
 
     await controller.enqueue([online(1), { id: 2, title: "Offline", file_path: "1.webm" }], "user");

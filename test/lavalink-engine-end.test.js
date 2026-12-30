@@ -84,3 +84,36 @@ test("a second track also reports its own natural end", async () => {
 
     assert.equal(ends.length, 1, "only the final, natural end is reported");
 });
+
+test("player.currentTrack is set before updatePlayer so TrackStartEvent carries the title", async () => {
+    const poru = new EventEmitter();
+    poru.players = new Map();
+    let seenDuringUpdate = null;
+    const player = {
+        guildId: "g1",
+        queue: [],
+        node: {
+            sessionId: "sess",
+            rest: {
+                updatePlayer: async () => {
+                    // Lavalink's TrackStartEvent can arrive before the HTTP
+                    // reply resolves: Poru emits it with player.currentTrack.
+                    seenDuringUpdate = player.currentTrack;
+                    poru.emit("trackStart", player, player.currentTrack);
+                    return {};
+                },
+            },
+        },
+        setVolume: async () => {},
+    };
+    poru.players.set("g1", player);
+
+    const engine = new LavalinkEngine({ poru, guildId: "g1" });
+    const titles = [];
+    poru.on("trackStart", (_p, t) => titles.push(t?.info?.title));
+
+    await engine.play({ encoded: "ENC-A", title: "Track A", duration_ms: 1000 });
+
+    assert.equal(seenDuringUpdate?.info?.title, "Track A", "currentTrack must be set before the REST call");
+    assert.deepEqual(titles, ["Track A"], "TrackStartEvent must not see a null/previous track");
+});

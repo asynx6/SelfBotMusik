@@ -85,10 +85,18 @@ async function applyRuntimeConfig(patch, ctx) {
             return { changed: true };
         }
 
-        // Lavalink config changed: cycle the node.
+        // Lavalink config changed: cycle the node. The voice session is bound
+        // to the OLD node's Lavalink session (its sessionId/token were sent
+        // there), so a new node would accept tracks but transmit nothing
+        // ("posisi tetap 0"). Leave voice here and join again once the new
+        // node is ready — a fresh handshake every time.
+        const wasInVoice = !!stateMod.State.voiceConnected;
         ctx.markPoruDirty();
         const p = ctx.getPlayer?.();
         if (p) { await chk(); }
+        if (wasInVoice) {
+            try { await ctx.leaveVC(true); } catch {}
+        }
         try {
             await ctx.ensurePoru();
         } catch (e) {
@@ -100,7 +108,7 @@ async function applyRuntimeConfig(patch, ctx) {
             await new Promise((r) => setTimeout(r, 200));
         }
         if (stateMod.State.connected && Runtime.channelId && Runtime.guildId) {
-            try { await ctx.joinVC(Runtime.guildId, Runtime.channelId); }
+            try { await ctx.joinVC(Runtime.guildId, Runtime.channelId, { lavalinkUp: true }); }
             catch (e) { console.error("❌ rejoinVC:", e.message); }
         }
         return { changed: true };

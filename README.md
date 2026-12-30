@@ -276,6 +276,84 @@ The server serves the same shell for all of them; the client picks the tab from
 `/` redirects to `/login` when unauthenticated and otherwise lands on
 `/pencarian`.
 
+## Fingerprint browser (token tidak langsung logout)
+
+Sejak akhir 2026 Discord mengikat token ke **browser asal token diambil**.
+Token yang dipakai dengan fingerprint client lain (User-Agent, versi browser,
+OS, client build) langsung diputuskan Discord begitu bot login — dashboard
+terlihat sehat padahal sesi sudah mati.
+
+Dashboard → **Pengaturan → Token Bot → Fingerprint Browser** menyimpan preset
+(`chrome`, `edge`, `firefox`, `safari`) atau User-Agent asli:
+
+```js
+// di console browser yang kamu pakai untuk ambil token:
+navigator.userAgent
+```
+
+Tempel hasilnya ke kolom **User-Agent** — browser, versi, OS, dan `sec-ch-ua`
+diturunkan otomatis dari string itu. Menyimpan fingerprint me-restart bot
+(sama seperti ganti token). Default: preset Chrome sesuai web client Discord
+terbaru (`modules/fingerprint.js`).
+
+## Lavalink node yang flapping (connect / disconnect terus)
+
+Node publik kadang memutus WebSocket tiap beberapa detik (close 1006). Poru 5
+otomatis memanggil `Node.reconnect()` di setiap close (plus `autoResume` yang
+me-restart semua player tiap kali socket terbuka) — di node yang tidak stabil
+itu jadi siklus connect→disconnect tanpa henti dan lagu mati tepat setelah
+mulai diputar.
+
+**Reconnect internal Poru dimatikan** lewat patch postinstall di
+`scripts/patch-poru.js` (idempoten — jalan tiap `npm install`): `Node.close()`
+tidak lagi memanggil `reconnect()` dan `autoResume` tidak dipakai. Sebagai
+gantinya bot menjadwalkan reconnect sendiri dengan exponential backoff
+(1.5s → 3s → 6s → … maks 60s, reset setelah node stabil 30 detik) lewat
+`scheduleLavalinkReconnect()` di `index.js`. Jadi node yang putus sebentar
+kembali online otomatis tanpa me-restart lagu yang sedang diputar. Kalau kamu
+mau sambungkan ulang manual:
+
+- **Pengaturan → Koneksi → Hubungkan ke Voice**, atau
+- **Pengaturan → Lavalink → Simpan Lavalink** (ubah lalu simpan host/port
+  untuk membangun node baru), atau restart bot.
+
+Patch yang sama juga memperbaiki dua sumber "node online tapi dashboard bilang
+offline":
+
+- `Node.disconnect()` dulu berhenti lebih awal kalau socket belum selesai
+  CONNECTING — socket setengah terbuka tertinggal sebagai ghost dan nanti
+  mengirim `op: "ready"` untuk node yang sudah dibuang. Sekarang socket selalu
+  ditutup.
+- `Node.close()` mengirim `nodeDisconnect` dua kali (sekali dari `disconnect()`,
+  sekali lagi dengan kode close). Sekarang satu event saja, lengkap dengan
+  kode close-nya.
+
+Error Lavalink yang tampil di dashboard berbahasa Indonesia (dengan detail
+teknisnya) dan bisa diseleksi / disalin (tombol salin di banner error).
+
+### Status "connected" hanya dari `op: "ready"`
+
+Poru menandai node `isConnected` begitu **socket terbuka** — padahal node yang
+backend-nya mati (mis. nginx 500 / upstream refused) tetap menerima upgrade
+WebSocket lalu memutusnya dengan 1006 tanpa pernah mengirim frame `ready`.
+Karena itu `State.connected` sekarang hanya di-set setelah Lavalink mengirim
+`op: "ready"` (yang membawa `sessionId`), dan status dashboard menampilkan node
+mana yang aktif (`State.activeNode`).
+
+### Node cadangan (failover)
+
+Kalau node milikmu di Pengaturan tidak pernah `ready` (mis. host publik sedang
+down), bot mencoba daftar cadangan di `FALLBACK_NODES`
+(`modules/poru-manager.js`) berurutan: **lavalinkv4.serenetia.com**,
+**freelavalinkvinster.in**, **lavalink.naig.me**. Node yang menang ditandai
+oranye di Pengaturan → Lavalink ("terhubung (node cadangan)") — node milikmu tetap
+dicoba lebih dulu dan kembali dipakai setelah host itu pulih (restart bot, atau
+ubah lalu simpan salah satu field Lavalink).
+
+Halaman **Pengaturan** dipecah menjadi sub-tab: **Koneksi**, **Lavalink**,
+**Token Bot**, **Fitur**, **Keamanan** — masing-masing dengan tombol simpannya
+sendiri.
+
 ## First boot
 
 1. Visit `http://localhost:3434`. You'll be redirected to `/login`.

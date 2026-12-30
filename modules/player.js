@@ -45,6 +45,11 @@ async function safeResolve(poru, payload) {
         if (/Cannot create property 'loadType'|<html|Unexpected token|is not valid JSON/i.test(msg)) {
             throw new Error("Node Lavalink membalas halaman error (bukan JSON) — node sedang down atau dibatasi");
         }
+        // Poru throws "No nodes are available." when the only node's socket is
+        // down. Say what the operator can act on, keep the raw reason.
+        if (/No nodes are available/i.test(msg)) {
+            throw new Error("Lavalink node terputus — sambungkan ulang: Pengaturan → Koneksi → Hubungkan ke Voice, atau Simpan Lavalink untuk konek ulang");
+        }
         throw e;
     }
     // Some node versions return the raw body instead of a Response object.
@@ -55,8 +60,8 @@ async function safeResolve(poru, payload) {
 }
 
 // A public node can drop its WS for a second mid-request. Retry once before
-// surfacing "not connected" — the node usually reconnects on its own, and a
-// failed search must not look like a broken dashboard.
+// surfacing "not connected" — a transient blip must not look like a broken
+// dashboard. (Auto-reconnect is disabled; a truly dead node stays dead.)
 const RECONNECTABLE_ERROR = /not connected|disconnected|node.*lavalink|lavalink.*node|websocket/i;
 async function retryOnceOnNodeDrop(fn) {
     try {
@@ -70,7 +75,7 @@ async function retryOnceOnNodeDrop(fn) {
 
 async function _searchTracks(poru, query, requester, opts = {}) {
     const node = [...poru.nodes.values()].find((n) => n.isConnected);
-    if (!node) throw new Error("Lavalink node is not connected");
+    if (!node) throw new Error("Lavalink node terputus — sambungkan ulang: Pengaturan → Koneksi → Hubungkan ke Voice, atau Simpan Lavalink untuk konek ulang");
 
     let q = String(query || "").trim();
     if (/^https?:\/\//i.test(q)) {
@@ -115,7 +120,7 @@ async function _searchTracksAuto(poru, query, requester, extraSources = [], opts
     let lastError = null;
     for (const attempt of attempts) {
         const node = [...poru.nodes.values()].find((n) => n.isConnected);
-        if (!node) throw new Error("Lavalink node is not connected");
+        if (!node) throw new Error("Lavalink node terputus — sambungkan ulang: Pengaturan → Koneksi → Hubungkan ke Voice, atau Simpan Lavalink untuk konek ulang");
         try {
             const res = await safeResolve(poru, {
                 query: attempt.q,

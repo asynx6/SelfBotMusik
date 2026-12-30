@@ -78,9 +78,12 @@ test("1. enqueue local track: one voice owner per session", async () => {
         duration_ms: 180000
     };
 
-    const makeController = (isLavalinkReady) => new PlayerController({
+    const makeController = (isLavalinkReady, isLocalLavalink = () => true) => new PlayerController({
         dataDir: tmpDir,
         isLavalinkReady,
+        // A node on this machine can stream /api/stream/:id, so a local file
+        // stays on the Lavalink session (no voice handoff).
+        isLocalLavalink,
         createLocalEngine: () => {
             localCreated++;
             localEngine = new MockEngine("local");
@@ -92,8 +95,8 @@ test("1. enqueue local track: one voice owner per session", async () => {
         }
     });
 
-    // Lavalink UP: one engine for the whole session, even for a local file.
-    // That avoids destroying/recreating the voice connection on every skip.
+    // Lavalink UP (local node): one engine for the whole session, even for a
+    // local file. That avoids destroying/recreating the voice connection.
     const controller = makeController(() => true);
     const res = await controller.enqueue([track], "user#0001");
 
@@ -106,10 +109,19 @@ test("1. enqueue local track: one voice owner per session", async () => {
     assert.equal(controller.queue.length, 1);
     assert.equal(controller.currentIndex, 0);
 
+    // Lavalink UP but REMOTE (public node): it cannot fetch 127.0.0.1, so a
+    // downloaded file must play from disk via LocalEngine instead of being
+    // re-resolved from YouTube (the "lagu offline tidak berbunyi" report).
+    const remoteController = makeController(() => true, () => false);
+    await remoteController.enqueue([track], "user#0001");
+    assert.equal(remoteController.currentEngineType, "local");
+    assert.equal(localEngine.playedTrack.title, "Local Track 1");
+    assert.equal(lavalinkCreated, 1, "the remote Lavalink engine is not used for a local file");
+
     // Lavalink DOWN: only a file on disk can play, so LocalEngine takes over.
     const offlineController = makeController(() => false);
     await offlineController.enqueue([track], "user#0001");
-    assert.equal(localCreated, 1);
+    assert.equal(localCreated, 2);
     assert.equal(lavalinkCreated, 1);
     assert.equal(offlineController.currentEngineType, "local");
     assert.equal(localEngine.playedTrack.title, "Local Track 1");
@@ -939,4 +951,39 @@ test("25. a burst of track-end events advances at most one track", async () => {
 
     assert.equal(engine.plays.length, 2, "the queue must not be walked by a duplicate-event burst");
     await controller.destroy();
+});
+
+test("26. engine handoff on a track switch never asks the old engine to leave voice", async () => {
+    const tmpDir = createTempDir();
+    fs.writeFileSync(path.join(tmpDir, "library", "1.webm"), "audio");
+
+    const destroyCalls = [];
+    class RecordingEngine extends MockEngine {
+        async destroy(opts) {
+            destroyCalls.push({ name: this.name, opts });
+            this.destroyed = true;
+        }
+    }
+
+    const controller = new PlayerController({
+        dataDir: tmpDir,
+        isLavalinkReady: () => true,
+        // Remote node: downloaded track must switch Lavalink -> Local.
+        isLocalLavalink: () => false,
+        createLavalinkEngine: () => new RecordingEngine("lavalink"),
+        createLocalEngine: () => new RecordingEngine("local"),
+    });
+
+    await controller.enqueue([
+        { id: 1, title: "Online", uri: "https://example.com/1" },
+        { id: 2, title: "Offline", file_path: "1.webm" },
+    ], "user");
+    await controller.next();
+
+    assert.equal(controller.currentEngineType, "local");
+    assert.equal(destroyCalls.length, 1);
+    assert.deepEqual(destroyCalls[0].opts, { leaveVoice: false }, "handoff must not send an op-4 leave");
+    await controller.destroy();
+
+    fs.rmSync(tmpDir, { recursive: true, force: true });
 });

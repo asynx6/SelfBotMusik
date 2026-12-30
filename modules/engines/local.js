@@ -79,7 +79,19 @@ class LocalEngine extends BaseEngine {
     }
 
     _ensureVoiceConnection() {
-        if (this.voiceConnection) return this.voiceConnection;
+        if (this.voiceConnection) {
+            const status = this.voiceConnection.state?.status;
+            // Test doubles / custom adapters have no state machine: trust them.
+            if (!status) return this.voiceConnection;
+            if (status !== VoiceConnectionStatus.Destroyed
+                && status !== VoiceConnectionStatus.Disconnected) {
+                return this.voiceConnection;
+            }
+            // A destroyed/disconnected connection is dead weight: destroy it
+            // and open a fresh one instead of handing ffmpeg's audio to it.
+            try { this.voiceConnection.destroy(); } catch {}
+            this.voiceConnection = null;
+        }
 
         // The bridge's adapter creator delivers the gateway packets in the
         // order @discordjs/voice needs, so its UDP socket actually starts.
@@ -276,7 +288,7 @@ class LocalEngine extends BaseEngine {
         return typeof duration === "number" ? duration : 0;
     }
 
-    async destroy() {
+    async destroy({ leaveVoice = true } = {}) {
         this._destroyed = true;
         clearTimeout(this._playStartTimer);
         this._stopping = true;
@@ -292,7 +304,20 @@ class LocalEngine extends BaseEngine {
         }
 
         if (this.voiceConnection && typeof this.voiceConnection.destroy === "function") {
-            try { this.voiceConnection.destroy(); } catch {}
+            const conn = this.voiceConnection;
+            const networking = conn.state?.networking;
+            try {
+                // @discordjs/voice destroy(adapterAvailable): false skips the
+                // op-4 leave payload. On an engine handoff (Local -> Lavalink)
+                // the bot must stay in the channel so Poru can take over
+                // without a visible leave/rejoin.
+                conn.destroy(leaveVoice);
+            } catch {}
+            if (!leaveVoice) {
+                // destroy(false) drops the state but leaves the voice WS/UDP
+                // sockets running. Close them without touching gateway state.
+                try { networking?.destroy?.(); } catch {}
+            }
         }
 
         this.voiceConnection = null;

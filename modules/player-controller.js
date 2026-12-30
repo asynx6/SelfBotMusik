@@ -72,6 +72,7 @@ class PlayerController extends EventEmitter {
         getVoiceTarget,
         onIntentionalDisconnect,
         isLavalinkReady,
+        isLocalLavalink,
         autoplayEnabled,
         loudness
     } = {}) {
@@ -84,6 +85,11 @@ class PlayerController extends EventEmitter {
         this.getVoiceTarget = getVoiceTarget || null;
         this.onIntentionalDisconnect = onIntentionalDisconnect || null;
         this.isLavalinkReady = isLavalinkReady || null;
+        // True when the Lavalink node runs on THIS machine (127.0.0.1/localhost)
+        // and can therefore fetch our /api/stream/:id. A remote/public node
+        // cannot reach loopback, so a downloaded file must play from disk via
+        // LocalEngine instead of being re-resolved from YouTube.
+        this.isLocalLavalink = typeof isLocalLavalink === "function" ? isLocalLavalink : () => false;
         this.autoplayEnabled = autoplayEnabled !== false; // default: true
         this.loudness = loudness || null;
         this._onTrackEndAutoplay = null; // returns one prepared track (pure)
@@ -118,6 +124,8 @@ class PlayerController extends EventEmitter {
         this._stallRetries = 0;
         // Guards against two track-switch triggers running at once (see _wireEngineListeners).
         this._switching = false;
+        // Serializes engine handoffs (see _activateEngine).
+        this._engineChain = null;
     }
 
     _hasLocalFile(track) {
@@ -131,18 +139,23 @@ class PlayerController extends EventEmitter {
     _resolveEngineType(track) {
         if (!track) return null;
 
-        // ONE voice owner per session. Switching between LavalinkEngine and
-        // LocalEngine destroys a voice connection and joins again — exactly
-        // the leave/rejoin seen on every skip with a mixed queue. Lavalink can
-        // play online tracks AND local files (stream URL, then URL/title
-        // resolve), so prefer it for the whole session whenever it is ready.
-        if (typeof this.createLavalinkEngine === "function"
-            && (!this.isLavalinkReady || this.isLavalinkReady())) {
-            return "lavalink";
+        const lavalinkReady = typeof this.createLavalinkEngine === "function"
+            && (!this.isLavalinkReady || this.isLavalinkReady());
+        const hasFile = this._hasLocalFile(track);
+
+        // A downloaded file is a local resource. Only a node on this machine
+        // can stream it over http://127.0.0.1 — a remote/public node resolves
+        // loopback against ITSELF, so routing a downloaded track there silently
+        // turns "offline playback" into another YouTube resolve (and stalls
+        // when that node cannot stream). Play from disk via LocalEngine unless
+        // the node is local.
+        if (hasFile) {
+            if (lavalinkReady && this.isLocalLavalink()) return "lavalink";
+            return "local";
         }
 
-        // Lavalink off: only files that physically exist can be played.
-        if (this._hasLocalFile(track)) return "local";
+        // Online-only track: Lavalink is the only engine that can fetch it.
+        if (lavalinkReady) return "lavalink";
 
         return null;
     }
@@ -167,34 +180,49 @@ class PlayerController extends EventEmitter {
      * Activate an engine, destroying the previous one only when the type
      * actually changes. Keeping the same engine is what keeps the bot inside
      * the voice channel across skip / track-end.
+     *
+     * Serialized: a fast double-click on "next" can start a second handoff
+     * while the first one is still awaiting destroy/create; both would destroy
+     * and create engines at once and leave an orphan voice connection. The
+     * chain makes the second call wait and then re-check the engine type.
      */
-    async _activateEngine(targetType) {
-        if (this.currentEngineType === targetType) return;
+    _activateEngine(targetType) {
+        const run = async () => {
+            if (this.currentEngineType === targetType) return;
 
-        this.onIntentionalDisconnect?.(true);
-        try {
-            if (this.currentEngine) {
-                await this.currentEngine.destroy();
-                this.currentEngine = null;
-                this.currentEngineType = null;
+            this.onIntentionalDisconnect?.(true);
+            try {
+                if (this.currentEngine) {
+                    // Handoff, not a disconnect: the outgoing engine must NOT send
+                    // an op-4 leave. A leave makes the bot visibly drop out of the
+                    // channel, fires voiceStateUpdate, and triggers the auto-rejoin
+                    // watchdog mid-switch (the "rejoin every time I change song"
+                    // report). The incoming engine joins the same channel instead.
+                    await this.currentEngine.destroy({ leaveVoice: false });
+                    this.currentEngine = null;
+                    this.currentEngineType = null;
+                }
+
+                // Prefer the latest voice target so a fresh LocalEngine connects
+                // to the channel the user actually selected.
+                const vt = typeof this.getVoiceTarget === "function" ? this.getVoiceTarget() : null;
+                const newEngine = targetType === "local"
+                    ? await this.createLocalEngine({ channelId: vt?.channelId })
+                    : await this.createLavalinkEngine();
+
+                if (!newEngine) throw new Error(`Failed to instantiate ${targetType} engine`);
+
+                this.currentEngine = newEngine;
+                this.currentEngineType = targetType;
+                this._wireEngineListeners(newEngine);
+            } finally {
+                // Genuine drops after the handoff must trigger auto-rejoin again.
+                this.onIntentionalDisconnect?.(false);
             }
-
-            // Prefer the latest voice target so a fresh LocalEngine connects
-            // to the channel the user actually selected.
-            const vt = typeof this.getVoiceTarget === "function" ? this.getVoiceTarget() : null;
-            const newEngine = targetType === "local"
-                ? await this.createLocalEngine({ channelId: vt?.channelId })
-                : await this.createLavalinkEngine();
-
-            if (!newEngine) throw new Error(`Failed to instantiate ${targetType} engine`);
-
-            this.currentEngine = newEngine;
-            this.currentEngineType = targetType;
-            this._wireEngineListeners(newEngine);
-        } finally {
-            // Genuine drops after the handoff must trigger auto-rejoin again.
-            this.onIntentionalDisconnect?.(false);
-        }
+        };
+        const next = (this._engineChain || Promise.resolve()).then(run, run);
+        this._engineChain = next.catch(() => {});
+        return next;
     }
 
     _logAudit(event, detail) {
@@ -663,8 +691,29 @@ class PlayerController extends EventEmitter {
             // usually a stale pause flag or a dropped stream on the node; a
             // fresh updatePlayer with paused:false fixes both without losing
             // the song the user actually asked for.
+            const curItem = this.queue[this.currentIndex];
+            const curTrack = curItem?.track;
             if (this._stallRetries < 1) {
                 this._stallRetries++;
+                // A downloaded file that is stalling through Lavalink (local
+                // node stream) is still on disk: play it directly instead of
+                // retrying the broken stream. This is the last line of defense
+                // for "lagu offline tidak berbunyi".
+                if (this.currentEngineType === "lavalink" && this._hasLocalFile(curTrack)
+                    && typeof this.createLocalEngine === "function") {
+                    console.log(`[player] stall — fallback LocalEngine untuk "${title}"`);
+                    try {
+                        await this._activateEngine("local");
+                        await this.currentEngine.play(curTrack, { volume: this.effectiveVolume(), startMs: 0 });
+                        this.paused = false;
+                        this.currentError = null;
+                        this._startStallWatchdog();
+                        this._emitState();
+                        return;
+                    } catch (e2) {
+                        console.warn(`[player] fallback LocalEngine gagal: ${e2.message}`);
+                    }
+                }
                 console.log(`[player] stall — reload sekali untuk "${title}"`);
                 try {
                     await this.playCurrent();
@@ -674,7 +723,7 @@ class PlayerController extends EventEmitter {
                 }
             }
             this._stallRetries = 0;
-            this._skipForward(this.queue[this.currentIndex]).catch(() => {});
+            this._skipForward(curItem).catch(() => {});
         }, 1000);
         // Never hold the process open for a timer.
         if (typeof this._stallTimer.unref === "function") this._stallTimer.unref();

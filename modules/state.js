@@ -4,6 +4,8 @@ const EventEmitter = require("events");
 
 const State = {
     connected: false,
+    // host:port of the Lavalink node that last sent `op: "ready"` ("" when offline).
+    activeNode: "",
     botReady: false,
     voiceConnected: false,
     playing: null,

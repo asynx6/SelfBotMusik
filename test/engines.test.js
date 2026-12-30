@@ -524,3 +524,38 @@ test("LocalEngine: a voice connection that never becomes ready fails loudly and 
 
     fs.rmSync(tmpDir, { recursive: true, force: true });
 });
+
+test("LavalinkEngine: handoff destroy detaches the player without sending an op-4 leave", async () => {
+    const mockPoru = new EventEmitter();
+    mockPoru.players = new Map();
+
+    let destroyCalled = false;
+    let destroyPlayerCalled = false;
+    const mockPlayer = new EventEmitter();
+    mockPlayer.guildId = "g1";
+    mockPlayer.queue = ["track1"];
+    mockPlayer.isConnected = true;
+    mockPlayer.destroy = async () => { destroyCalled = true; };
+    mockPlayer.node = {
+        sessionId: "sess",
+        rest: {
+            updatePlayer: async () => ({}),
+            destroyPlayer: async (gid) => { destroyPlayerCalled = gid; return {}; },
+        },
+    };
+    mockPoru.resolve = async () => ({
+        loadType: "track",
+        tracks: [{ track: "ENCODED", info: { title: "Track" } }],
+    });
+    mockPoru.players.set("g1", mockPlayer);
+
+    const engine = new LavalinkEngine({ poru: mockPoru, guildId: "g1" });
+    await engine.play({ title: "Track", source_type: "lavalink", uri: "http://example.com" });
+
+    await engine.destroy({ leaveVoice: false });
+
+    assert.equal(destroyCalled, false, "player.destroy() sends channel_id:null — must not be used on handoff");
+    assert.equal(mockPoru.players.has("g1"), false, "player must be detached from Poru's map");
+    assert.equal(destroyPlayerCalled, "g1", "node-side player is still cleaned up");
+    assert.equal(mockPlayer.queue.length, 0);
+});

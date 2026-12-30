@@ -1,6 +1,7 @@
 "use strict";
 
 const db = require("./database");
+const fingerprint = require("./fingerprint");
 
 // Runtime config keys persisted in the `settings` table.
 const LAVALINK_KEYS = ["lavalink_host", "lavalink_port", "lavalink_password", "lavalink_secure"];
@@ -73,6 +74,9 @@ function publicConfig(rt) {
         // Token Discord tidak pernah dikirim balik ke browser — hanya status.
         hasBotToken: !!getDiscordToken(),
         botTokenSource: tokenSource(),
+        // Fingerprint browser untuk login token (Pengaturan → Token Bot).
+        fingerprint: fingerprint.loadRaw(db),
+        fingerprintPresets: fingerprint.presetList(),
     };
 }
 
