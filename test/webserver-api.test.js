@@ -580,3 +580,17 @@ test("GET /api/stream/:id serves local audio with range support and token/cookie
     const missing = await request("GET", "/api/stream/999999");
     assert.equal(missing.status, 404);
 });
+
+test("GET /healthz is unauthenticated and reports liveness fields", async () => {
+    const res = await fetch(`http://127.0.0.1:${server.address().port}/healthz`);
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(body.ok, true);
+    assert.equal(body.pid, process.pid);
+    assert.equal(typeof body.uptime, "number");
+    assert.equal(typeof body.rss, "number");
+    assert.equal(typeof body.heapUsed, "number");
+    assert.equal(typeof body.botReady, "boolean");
+    assert.equal(typeof body.voiceConnected, "boolean");
+    assert.equal(typeof body.connected, "boolean");
+});

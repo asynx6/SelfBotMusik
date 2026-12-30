@@ -51,6 +51,9 @@ class LavalinkEngine extends BaseEngine {
         this._nativePollMs = Number(nativePollMs ?? process.env.LAVALINK_NATIVE_POLL_MS ?? 300);
         this._nodeInfo = null;
         this._nodeInfoFor = null;
+        // Session id of a node that advertised native metadata mirroring but
+        // never produced audio; skip the 7s probe on later tracks.
+        this._nativeMirrorFailedFor = null;
 
         this._listenersWired = false;
         this._trackEnded = false;
@@ -546,14 +549,17 @@ class LavalinkEngine extends BaseEngine {
                 }
                 if (!loaded) {
                     const sourceKey = String(track?.info?.sourceName || trackRow.source_name || "").toLowerCase();
+                    const nodeKey = player?.node?.sessionId || "node";
                     const info = await this._getNodeInfo(player);
                     let nativeOk = false;
-                    if (this._nodeAdvertisesSource(info, sourceKey)) {
+                    if (this._nodeAdvertisesSource(info, sourceKey)
+                        && this._nativeMirrorFailedFor !== nodeKey) {
                         await load(track);
                         nativeOk = await this._verifyPlaybackProgress(player);
                         if (nativeOk) {
                             console.log(`[lavalink] native mirror ${sourceKey} → "${original.title}" (posisi bergerak)`);
                         } else {
+                            this._nativeMirrorFailedFor = nodeKey;
                             console.warn(`[lavalink] native ${sourceKey} tidak menghasilkan audio untuk "${original.title}" — cari mirror`);
                         }
                     }
