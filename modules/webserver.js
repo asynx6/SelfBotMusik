@@ -1038,7 +1038,13 @@ function buildServer(ctx) {
 
     // === HTTP + WS ===
     const server = http.createServer(app);
-    const wss = new WebSocketServer({ server });
+    // The dashboard socket carries the same state as /api/state; reject
+    // upgrades without a valid session cookie (upgrade requests bypass
+    // cookie-parser, so read the raw header).
+    const wss = new WebSocketServer({
+        server,
+        verifyClient: (info) => auth.verifyCookieHeader(info.req?.headers?.cookie),
+    });
     ctx.wss = wss;
     broadcaster.attach(wss);
     // (Removed unused seq counter — the WebSocket payload already carries 'tag'.)
@@ -1055,42 +1061,85 @@ function buildServer(ctx) {
     stateMod.emitter.on("tick", () => broadcaster.request("tick"));
 
     // Streaming endpoint for local library files (used by internal Lavalink playback)
+    const STREAM_CONTENT_TYPES = {
+        webm: "audio/webm",
+        ogg: "audio/ogg",
+        opus: "audio/ogg",
+        oga: "audio/ogg",
+        mp3: "audio/mpeg",
+        m4a: "audio/mp4",
+        aac: "audio/aac",
+        wav: "audio/wav",
+        flac: "audio/flac",
+    };
     app.get("/api/stream/:id", (req, res) => {
         try {
+            // This endpoint bypasses the JWT middleware so a Lavalink node
+            // (even in another container) can fetch audio. Keep it closed to
+            // the public: loopback, valid session cookie, or the HMAC token
+            // embedded in stream URLs by LavalinkEngine.
+            const isLoopback = ["127.0.0.1", "::1", "::ffff:127.0.0.1"]
+                .includes(req.socket?.remoteAddress);
+            const tokenOk = typeof req.query.token === "string"
+                && req.query.token === auth.streamToken();
+            if (!isLoopback && !tokenOk && !auth.verifyToken(req)) {
+                return res.status(401).send("Unauthorized");
+            }
             const id = Number(req.params.id);
             if (!Number.isInteger(id)) return res.status(400).send("Invalid track ID");
             const row = lib.getById(id);
             if (!row || !row.file_path) return res.status(404).send("File not found");
             const filePath = lib.resolveFilePath(row.file_path);
-            if (!require("fs").existsSync(filePath)) return res.status(404).send("File missing on disk");
-
             const fs = require("fs");
+            if (!fs.existsSync(filePath)) return res.status(404).send("File missing on disk");
+
             const stat = fs.statSync(filePath);
             const fileSize = stat.size;
+            const contentType = STREAM_CONTENT_TYPES[String(row.format || "").toLowerCase()] || "audio/mpeg";
             const range = req.headers.range;
 
             if (range) {
-                const parts = range.replace(/bytes=/, "").split("-");
-                const start = parseInt(parts[0], 10);
-                const end = parts[1] ? parseInt(parts[1], 10) : fileSize - 1;
+                const m = /^bytes=(\d*)-(\d*)$/.exec(String(range).trim());
+                if (!m || (m[1] === "" && m[2] === "")) {
+                    res.writeHead(416, { "Content-Range": `bytes */${fileSize}` });
+                    return res.end();
+                }
+                let start;
+                let end;
+                if (m[1] === "") {
+                    // Suffix range: last N bytes.
+                    const suffix = parseInt(m[2], 10);
+                    start = Math.max(0, fileSize - suffix);
+                    end = fileSize - 1;
+                } else {
+                    start = parseInt(m[1], 10);
+                    end = m[2] === "" ? fileSize - 1 : parseInt(m[2], 10);
+                }
+                if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0
+                    || start >= fileSize || end < start) {
+                    res.writeHead(416, { "Content-Range": `bytes */${fileSize}` });
+                    return res.end();
+                }
+                if (end >= fileSize) end = fileSize - 1;
                 const chunksize = (end - start) + 1;
                 const file = fs.createReadStream(filePath, { start, end });
-                const head = {
+                file.on("error", () => { try { res.destroy(); } catch {} });
+                res.writeHead(206, {
                     "Content-Range": `bytes ${start}-${end}/${fileSize}`,
                     "Accept-Ranges": "bytes",
                     "Content-Length": chunksize,
-                    "Content-Type": row.format === "webm" ? "audio/webm" : (row.format === "ogg" || row.format === "opus" ? "audio/ogg" : "audio/mpeg"),
-                };
-                res.writeHead(206, head);
+                    "Content-Type": contentType,
+                });
                 file.pipe(res);
             } else {
-                const head = {
+                res.writeHead(200, {
                     "Content-Length": fileSize,
-                    "Content-Type": row.format === "webm" ? "audio/webm" : (row.format === "ogg" || row.format === "opus" ? "audio/ogg" : "audio/mpeg"),
+                    "Content-Type": contentType,
                     "Accept-Ranges": "bytes",
-                };
-                res.writeHead(200, head);
-                fs.createReadStream(filePath).pipe(res);
+                });
+                const file = fs.createReadStream(filePath);
+                file.on("error", () => { try { res.destroy(); } catch {} });
+                file.pipe(res);
             }
         } catch (e) {
             console.error("api/stream error:", e.message);

@@ -104,13 +104,36 @@ function issueToken(res, req) {
     return token;
 }
 
-function verifyToken(req) {
-    const tok = req.cookies?.[SESSION_COOKIE];
+function verifyTokenString(tok) {
     if (!tok) return false;
     try {
         const payload = jwt.verify(tok, JWT_SECRET);
         return payload?.sub === "admin";
     } catch { return false; }
+}
+
+function verifyToken(req) {
+    return verifyTokenString(req.cookies?.[SESSION_COOKIE]);
+}
+
+/** Verify the session cookie on raw headers (WebSocket upgrade has no cookie-parser). */
+function verifyCookieHeader(cookieHeader) {
+    const raw = String(cookieHeader || "");
+    const match = raw.match(/(?:^|;\s*)auth_token=([^;]+)/);
+    return match ? verifyTokenString(decodeURIComponent(match[1])) : false;
+}
+
+/**
+ * Shared secret for the internal audio stream endpoint (/api/stream/:id).
+ * Lavalink (local or in another container) fetches stream URLs without a
+ * browser session; embedding this HMAC keeps the endpoint from being public
+ * while still working for the node.
+ */
+function streamToken() {
+    return require("crypto")
+        .createHmac("sha256", JWT_SECRET)
+        .update("sbm-stream-v1")
+        .digest("hex");
 }
 
 module.exports = {
@@ -127,4 +150,7 @@ module.exports = {
     pruneAttempts,
     issueToken,
     verifyToken,
+    verifyTokenString,
+    verifyCookieHeader,
+    streamToken,
 };

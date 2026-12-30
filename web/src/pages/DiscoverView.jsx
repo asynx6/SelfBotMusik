@@ -127,10 +127,10 @@ export default function DiscoverView({ onNotification }) {
         </div>
 
         <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-          {results.map((track) => {
+          {results.map((track, idx) => {
             return (
               <div
-                key={track.id}
+                key={track.id ?? `${track.sourceName || "src"}:${track.identifier || track.uri || idx}`}
                 style={{
                   display: "flex",
                   alignItems: "center",
@@ -155,17 +155,23 @@ export default function DiscoverView({ onNotification }) {
                 </div>
 
                 <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                  <AddToPlaylistButton
-                    trackId={track.id}
-                    onNotification={onNotification}
-                    compact
-                  />
+                  {/* Search results have no library id until played/queued;
+                      download & playlist actions need a persisted row. */}
+                  {Number.isInteger(track.id) && (
+                    <AddToPlaylistButton
+                      trackId={track.id}
+                      onNotification={onNotification}
+                      compact
+                    />
+                  )}
 
-                  <DownloadButton
-                    trackId={track.id}
-                    downloaded={!!track.downloaded}
-                    onNotification={onNotification}
-                  />
+                  {Number.isInteger(track.id) && (
+                    <DownloadButton
+                      trackId={track.id}
+                      downloaded={!!track.downloaded}
+                      onNotification={onNotification}
+                    />
+                  )}
 
                   <button
                     onClick={() => handleAddToQueue(track)}

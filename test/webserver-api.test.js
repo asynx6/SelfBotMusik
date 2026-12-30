@@ -532,3 +532,51 @@ test("GET /api/state keeps the system lastError separate from playback errors", 
     stateMod.patch({ lastError: null });
     controller.currentError = null;
 });
+
+test("GET /api/stream/:id serves local audio with range support and token/cookie/loopback guard", async () => {
+    const auth = require("../modules/auth");
+    const t = library.findBySourceKey("youtube:vid1");
+    const fileName = `${t.id}.mp3`;
+    fs.writeFileSync(path.join(library.getLibraryDir(), fileName), "abcdefghij");
+    library.attachFile(t.id, { filePath: fileName, fileSize: 10, format: "mp3", sha256: "stream-hash" });
+
+    // Loopback (Lavalink on this machine) is allowed without a cookie.
+    const fullRes = await fetch(`http://127.0.0.1:${server.address().port}/api/stream/${t.id}`);
+    assert.equal(fullRes.status, 200);
+    assert.equal(await fullRes.text(), "abcdefghij");
+    assert.match(fullRes.headers.get("content-type"), /audio\/mpeg/);
+    assert.equal(fullRes.headers.get("accept-ranges"), "bytes");
+
+    // Explicit HMAC token (used by Lavalink in another container).
+    const withToken = await fetch(`http://127.0.0.1:${server.address().port}/api/stream/${t.id}?token=${auth.streamToken()}`);
+    assert.equal(withToken.status, 200);
+    assert.equal(await withToken.text(), "abcdefghij");
+
+    // Byte range.
+    const part = await fetch(`http://127.0.0.1:${server.address().port}/api/stream/${t.id}`, {
+        headers: { cookie: AUTH_COOKIE, range: "bytes=0-2" },
+    });
+    assert.equal(part.status, 206);
+    assert.equal(part.headers.get("content-range"), "bytes 0-2/10");
+    assert.equal(await part.text(), "abc");
+
+    // Suffix range.
+    const suffix = await fetch(`http://127.0.0.1:${server.address().port}/api/stream/${t.id}`, {
+        headers: { cookie: AUTH_COOKIE, range: "bytes=-3" },
+    });
+    assert.equal(suffix.status, 206);
+    assert.equal(await suffix.text(), "hij");
+
+    // Invalid / unsatisfiable ranges are 416, not a crash.
+    for (const range of ["bytes=abc", "bytes=99-100", "bytes=5-2"]) {
+        const bad = await fetch(`http://127.0.0.1:${server.address().port}/api/stream/${t.id}`, {
+            headers: { cookie: AUTH_COOKIE, range },
+        });
+        assert.equal(bad.status, 416, `range ${range} must be 416`);
+    }
+
+    const badId = await request("GET", "/api/stream/abc");
+    assert.equal(badId.status, 400);
+    const missing = await request("GET", "/api/stream/999999");
+    assert.equal(missing.status, 404);
+});

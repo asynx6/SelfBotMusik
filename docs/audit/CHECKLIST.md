@@ -23,8 +23,8 @@ Baseline: Node 22.23.4, `npm test` = 248 tests / 247 pass / 0 fail / 0 cancelled
 | 10 | Playback file lokal & handoff engine | LIVE (sebelum audit) | — | — | `test/offline-regression.test.js`, `engines.test.js` | `1ee0b97` |
 | 11 | Playlist buatan sendiri, Liked Songs, riwayat | TODO | | | | |
 | 12 | Autoplay & rekomendasi | TODO | | | | |
-| 13 | Auth, settings, token, keamanan route & stream | TODO | | | | |
-| 14 | Dashboard: tombol, WebSocket, refresh, dua tab | TODO | | | | |
+| 13 | Auth, settings, token, keamanan route & stream | FIXED | `/api/stream/:id` terbuka tanpa auth untuk publik; parsing Range tidak valid crash/416 salah; WebSocket dashboard menerima koneksi tanpa cookie sesi | `modules/webserver.js`, `modules/auth.js`, `modules/engines/lavalink.js`, `index.js` | `test/websocket.test.js`, `test/webserver-api.test.js` (stream range/token), `test/auth.test.js` | lihat commit |
+| 14 | Dashboard: tombol, WebSocket, refresh, dua tab | FIXED | Tombol Unduh / Tambah-ke-playlist di hasil pencarian mengirim `trackId:null` (selalu gagal) + React key null; bundle public/ di-rebuild | `web/src/pages/DiscoverView.jsx`, `public/` (hasil build) | build `vite build`; `test/websocket.test.js`, `test/webserver-api.test.js` | lihat commit |
 | 15 | Restart proses, supervise.js, memori | TODO | | | | |
 
 ## Route di `modules/webserver.js`

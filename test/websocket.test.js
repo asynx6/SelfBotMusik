@@ -60,8 +60,11 @@ server.listen(0, "127.0.0.1");
  * can land in the same I/O tick as the `open` event — before any listener is
  * attached. Buffering from construction removes that race.
  */
-function connectClient(port) {
-    const socket = new WebSocket(`ws://127.0.0.1:${port}`);
+function connectClient(port, { cookie } = {}) {
+    const authCookie = cookie !== undefined
+        ? cookie
+        : "auth_token=" + require("jsonwebtoken").sign({ sub: "admin", role: "admin", ts: Date.now() }, "test-secret", { expiresIn: 3600 });
+    const socket = new WebSocket(`ws://127.0.0.1:${port}`, { headers: authCookie ? { Cookie: authCookie } : {} });
     const buffered = [];
     const waiters = [];
 
@@ -146,4 +149,24 @@ test("ws: position ticks reach the client", async () => {
     assert.equal(frame.data.position, 5000);
 
     socket.close();
+});
+
+test("ws: connections without a valid session cookie are rejected", async () => {
+    const port = server.address().port;
+    await assert.rejects(
+        () => new Promise((resolve, reject) => {
+            const sock = new WebSocket(`ws://127.0.0.1:${port}`);
+            sock.once("open", () => { sock.close(); resolve(); });
+            sock.once("error", reject);
+        }),
+        /401|Unexpected server response/i
+    );
+    await assert.rejects(
+        () => new Promise((resolve, reject) => {
+            const sock = new WebSocket(`ws://127.0.0.1:${port}`, { headers: { Cookie: "auth_token=not-a-jwt" } });
+            sock.once("open", () => { sock.close(); resolve(); });
+            sock.once("error", reject);
+        }),
+        /401|Unexpected server response/i
+    );
 });

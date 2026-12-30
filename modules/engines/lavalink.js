@@ -38,12 +38,13 @@ class LavalinkEngine extends BaseEngine {
      */
     static METADATA_ONLY_SOURCES = new Set(["spotify", "applemusic", "deezer", "tidal", "qobuz", "yandexmusic", "jiosaavn"]);
 
-    constructor({ poru, guildId, library = null, nativeVerifyMs, nativePollMs } = {}) {
+    constructor({ poru, guildId, library = null, streamToken = null, nativeVerifyMs, nativePollMs } = {}) {
         super();
         this.name = "lavalink";
         this.poru = poru;
         this.guildId = guildId;
         this.library = library;
+        this.streamToken = streamToken || process.env.STREAM_TOKEN || null;
         // How long to watch playback before deciding a node's native Spotify
         // stream really produces audio. Injectable so tests stay fast.
         this._nativeVerifyMs = Number(nativeVerifyMs ?? process.env.LAVALINK_NATIVE_VERIFY_MS ?? 7000);
@@ -442,7 +443,8 @@ class LavalinkEngine extends BaseEngine {
                     track = await this._resolveRemote(trackRow);
                 } else {
                     const baseUrl = process.env.STREAM_BASE_URL || `http://127.0.0.1:${Number(process.env.WEB_PORT || 3434)}`;
-                    const streamUrl = `${baseUrl}/api/stream/${trackRow.id}`;
+                    const streamUrl = `${baseUrl}/api/stream/${trackRow.id}`
+                        + `${this.streamToken ? `?token=${encodeURIComponent(this.streamToken)}` : ""}`;
                     let loaded = null;
                     try {
                         const res = await safeResolve(this.poru, { query: streamUrl, requester: this.requester });
