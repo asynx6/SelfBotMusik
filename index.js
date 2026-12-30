@@ -26,7 +26,26 @@ process.on("unhandledRejection", (reason) => {
     console.error("⚠️  unhandledRejection:", reason?.message || reason);
 });
 
-const db = require("./modules/database");
+let db;
+try {
+    db = require("./modules/database");
+} catch (err) {
+    // Native module compiled for another Node major (e.g. `npm rebuild` was
+    // run with a different Node than `npm start`). Fail with the exact fix
+    // instead of a raw "was compiled against a different Node.js version".
+    if (err && err.code === "ERR_DLOPEN_FAILED" && /NODE_MODULE_VERSION/.test(err.message)) {
+        const compiled = (err.message.match(/using\s+NODE_MODULE_VERSION\s+(\d+)/) || [])[1];
+        const required = (err.message.match(/requires\s+NODE_MODULE_VERSION\s+(\d+)/) || [])[1];
+        console.error("\n❌ better-sqlite3 tidak cocok dengan Node.js yang menjalankan bot.");
+        console.error(`   Node aktif: ${process.version} (ABI ${required || process.versions.modules}), binary better-sqlite3: ABI ${compiled || "?"}`);
+        console.error("   Perbaiki dengan Node yang sama seperti `npm start`:");
+        console.error("     npm rebuild better-sqlite3");
+        console.error("   atau: cd node_modules/better-sqlite3 && npx prebuild-install");
+        console.error("   (cek `node -v` vs `npm -v` — kalau beda instalasi, pakai path Node yang sama)\n");
+        process.exit(1);
+    }
+    throw err;
+}
 
 const cfgMod = require("./modules/config");
 const { getDiscordToken } = cfgMod;
