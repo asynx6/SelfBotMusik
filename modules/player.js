@@ -63,6 +63,38 @@ async function safeResolve(poru, payload) {
 // surfacing "not connected" — a transient blip must not look like a broken
 // dashboard. (Auto-reconnect is disabled; a truly dead node stays dead.)
 const RECONNECTABLE_ERROR = /not connected|disconnected|node.*lavalink|lavalink.*node|websocket/i;
+
+// Stateless REST fallback for SEARCH only: when the connected node keeps
+// answering `empty` (overloaded public node), resolve the query directly on a
+// fallback node's REST API. The encoded track string is node-agnostic, so the
+// result still plays through the connected node's player. Playback itself is
+// never routed here — only loadtracks.
+const SEARCH_FALLBACK_NODES = [
+    { host: "lavalinkv4.serenetia.com", port: 443, password: "https://seretia.link/discord", secure: true },
+    { host: "lavalink.naig.me", port: 443, password: "naig1229", secure: true },
+    { host: "freelavalinkvinster.in", port: 443, password: "youshallnotpass", secure: true },
+];
+
+async function _searchViaFallbackRest(bareQuery, source = "ytsearch") {
+    const identifier = `${source}:${bareQuery}`;
+    for (const node of SEARCH_FALLBACK_NODES) {
+        try {
+            const base = `${node.secure ? "https" : "http"}://${node.host}:${node.port}`;
+            const ctrl = AbortSignal.timeout(12000);
+            const res = await fetch(`${base}/v4/loadtracks?identifier=${encodeURIComponent(identifier)}`, {
+                headers: { Authorization: node.password },
+                signal: ctrl,
+            });
+            if (!res.ok) continue;
+            const data = await res.json();
+            if (data?.loadType === "search" && Array.isArray(data.data) && data.data.length) {
+                console.log(`[search] fallback ${node.host} mengembalikan ${data.data.length} hasil (node utama macet)`);
+                return data.data;
+            }
+        } catch { /* try the next fallback node */ }
+    }
+    return null;
+}
 async function retryOnceOnNodeDrop(fn) {
     try {
         return await fn();
@@ -87,6 +119,21 @@ async function _searchTracks(poru, query, requester, opts = {}) {
     const res = await safeResolve(poru, { query: q, source: "ytsearch", requester });
     if (!res) throw new Error("Lavalink did not respond");
     if (res.loadType === "empty" || res.loadType === "error") {
+        // Overloaded public nodes intermittently return `empty` for perfectly
+        // valid queries (observed on millohost: same query succeeds seconds
+        // later). Retry with a short backoff before giving up — a transient
+        // empty is not "no results".
+        for (let attempt = 1; attempt <= 3; attempt++) {
+            await new Promise((r) => setTimeout(r, 500 * attempt));
+            const retry = await safeResolve(poru, { query: q, source: "ytsearch", requester });
+            if (retry && retry.loadType === "search" && retry.tracks?.length) return [retry.tracks[0]];
+            if (retry && retry.loadType === "track") return [retry.tracks[0]];
+            if (retry && retry.loadType === "playlist") return opts.all ? retry.tracks : [retry.tracks[0]];
+        }
+        // Node keeps answering empty: resolve on a fallback node's REST API.
+        // The encoded string is node-agnostic, so it still plays here.
+        const alt = await _searchViaFallbackRest(q, "ytsearch");
+        if (alt?.length) return opts.all ? alt : [alt[0]];
         throw new Error("No results");
     }
     if (res.loadType === "track") return [res.tracks[0]];
@@ -117,34 +164,45 @@ async function _searchTracksAuto(poru, query, requester, extraSources = [], opts
         }
     }
 
-    let lastError = null;
-    for (const attempt of attempts) {
-        const node = [...poru.nodes.values()].find((n) => n.isConnected);
-        if (!node) throw new Error("Lavalink node terputus — sambungkan ulang: Pengaturan → Koneksi → Hubungkan ke Voice, atau Simpan Lavalink untuk konek ulang");
-        try {
-            const res = await safeResolve(poru, {
-                query: attempt.q,
-                ...(attempt.source ? { source: attempt.source } : {}),
-                requester,
-            });
-            if (!res || res.loadType === "empty" || res.loadType === "error") {
-                lastError = new Error("No results");
-                continue;
+    // Overloaded public nodes intermittently return `empty` for valid queries;
+    // re-resolve each attempt with a short backoff so one flaky response does
+    // not abort the whole auto-source chain.
+    for (let retryNo = 0; retryNo < 2; retryNo++) {
+        if (retryNo > 0) await new Promise((r) => setTimeout(r, 600 * retryNo));
+        let lastError = null;
+        for (const attempt of attempts) {
+            const node = [...poru.nodes.values()].find((n) => n.isConnected);
+            if (!node) throw new Error("Lavalink node terputus — sambungkan ulang: Pengaturan → Koneksi → Hubungkan ke Voice, atau Simpan Lavalink untuk konek ulang");
+            try {
+                const res = await safeResolve(poru, {
+                    query: attempt.q,
+                    ...(attempt.source ? { source: attempt.source } : {}),
+                    requester,
+                });
+                if (!res || res.loadType === "empty" || res.loadType === "error") {
+                    lastError = new Error("No results");
+                    continue;
+                }
+                if (res.loadType === "track") return { tracks: [res.tracks[0]], playlistName: null };
+                if (res.loadType === "search") {
+                    return {
+                        tracks: opts.all ? res.tracks : [res.tracks[0]],
+                        playlistName: null,
+                    };
+                }
+                if (res.loadType === "playlist") {
+                    return { tracks: res.tracks, playlistName: res.playlist?.name || null };
+                }
+            } catch (e) {
+                lastError = e;
             }
-            if (res.loadType === "track") return { tracks: [res.tracks[0]], playlistName: null };
-            if (res.loadType === "search") {
-                return {
-                    tracks: opts.all ? res.tracks : [res.tracks[0]],
-                    playlistName: null,
-                };
-            }
-            if (res.loadType === "playlist") {
-                return { tracks: res.tracks, playlistName: res.playlist?.name || null };
-            }
-        } catch (e) {
-            lastError = e;
         }
+        if (lastError && !/No results/i.test(String(lastError?.message || ""))) throw lastError;
     }
+    // Every source answered empty: resolve on a fallback node's REST API.
+    const bare = String(query).replace(/^(ytsearch|ytmsearch|spsearch|dzsearch|amsearch|scsearch):/i, "").trim();
+    const alt = await _searchViaFallbackRest(bare, "ytsearch");
+    if (alt?.length) return { tracks: opts.all ? alt : [alt[0]], playlistName: null };
     throw lastError || new Error("No results");
 }
 

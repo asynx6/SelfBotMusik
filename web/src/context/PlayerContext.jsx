@@ -18,6 +18,7 @@ const INITIAL_STATE = {
   lastError: null,
   playbackError: null,
   loop: 0,
+  loading: false,
   needsSetup: false,
 };
 
@@ -32,7 +33,7 @@ function stableKey(s) {
   for (const t of q) queueKey += "," + (t.id ?? t.uri ?? t.title);
   return [
     s.connected, s.activeNode, s.botReady, s.voiceConnected, s.paused, s.volume, s.loop,
-    s.lastError, s.playbackError, s.voiceChannelId, s.guildId,
+    s.lastError, s.playbackError, s.voiceChannelId, s.guildId, s.loading,
     s.playing ? `${s.playing.id}|${s.playing.title}|${s.playing.uri}|${s.playing.duration}` : "",
     queueKey,
   ].join("~");

@@ -144,6 +144,21 @@ class PlayerController extends EventEmitter {
     _runTransition(fn) {
         const next = (this._transitionChain || Promise.resolve()).then(fn, fn);
         this._transitionChain = next.catch(() => {});
+        // Expose "busy" so the dashboard can show a loading state while a
+        // play/skip/stop transition resolves (search can take seconds on a
+        // busy node) instead of a frozen UI the user thinks is stuck.
+        // Only the LAST transition clears it: comparing the token avoids an
+        // older transition's finally() clearing the flag of a newer one.
+        this._busyToken = (this._busyToken || 0) + 1;
+        const token = this._busyToken;
+        this._busy = true;
+        next.finally(() => {
+            if (this._busyToken !== token) return;
+            this._busy = false;
+            // The snapshot must be re-broadcast or the dashboard keeps the
+            // last "loading: true" frame it received.
+            try { this._emitState(); } catch { /* best effort */ }
+        }).catch(() => {});
         return next;
     }
 
@@ -1129,6 +1144,9 @@ class PlayerController extends EventEmitter {
             volume: this.volume,
             loop: this.loop,
             position,
+            // True while a play/skip/stop transition is resolving — the
+            // dashboard shows a loading indicator instead of a frozen UI.
+            loading: !!this._busy,
             // Surfaced to the dashboard so a track that could not play shows a
             // reason instead of silently disappearing.
             lastError: this.currentError ? String(this.currentError.message || this.currentError) : null

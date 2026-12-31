@@ -27,6 +27,29 @@ function formatTime(ms) {
   return `${m}:${s < 10 ? "0" : ""}${s}`;
 }
 
+// Inline loading spinner shown while a play/skip/stop transition resolves on
+// the server (search on a busy node can take seconds). Without it the player
+// just looks frozen and users click skip repeatedly — which queues MORE
+// transitions and makes everything slower.
+function LoadingSpinner({ size = 16 }) {
+  return (
+    <span
+      aria-label="Memuat"
+      role="status"
+      style={{
+        width: size,
+        height: size,
+        display: "inline-block",
+        border: "2px solid rgba(255,255,255,0.3)",
+        borderTopColor: "#fff",
+        borderRadius: "50%",
+        animation: "sbm-spin 0.8s linear infinite",
+        boxSizing: "border-box",
+      }}
+    />
+  );
+}
+
 const VOLUME_MIN = 0;
 const VOLUME_MAX = 100;
 
@@ -162,6 +185,14 @@ export default function BottomPlayer() {
   // The banner is selectable + has a copy button: the message is the whole
   // diagnostic, and pointer-events:none made it impossible to copy.
   const activeError = state.playbackError || state.lastError;
+  // Raw exceptions (stack traces, HTML error pages from a dying node) are not
+  // useful to a music listener — show the readable line instead.
+  const friendlyError = activeError
+    ? String(activeError)
+        .replace(/<html[\s\S]*$/i, "Node Lavalink bermasalah — coba lagi atau ganti node di Pengaturan")
+        .replace(/Unexpected token [^\s]+/i, "")
+        .split("\n").map((l) => l.trim()).filter(Boolean)[0] || String(activeError)
+    : null;
   const errorBanner = activeError ? (
     <div
       role="alert"
@@ -185,7 +216,7 @@ export default function BottomPlayer() {
       }}
     >
       <AlertCircle size={14} style={{ flexShrink: 0, marginTop: 1 }} />
-      <span style={{ flex: 1, minWidth: 0, wordBreak: "break-word" }}>{activeError}</span>
+      <span style={{ flex: 1, minWidth: 0, wordBreak: "break-word" }}>{friendlyError}</span>
       <button
         type="button"
         onClick={() => {
@@ -275,7 +306,9 @@ export default function BottomPlayer() {
               justifyContent: "center",
             }}
           >
-            {!current || state.paused ? <Play size={18} fill="#fff" /> : <Pause size={18} fill="#fff" />}
+            {state.loading ? (
+              <LoadingSpinner size={18} />
+            ) : (!current || state.paused ? <Play size={18} fill="#fff" /> : <Pause size={18} fill="#fff" />)}
           </button>
 
           <button
@@ -365,7 +398,9 @@ export default function BottomPlayer() {
               cursor: current ? "pointer" : "default",
             }}
           >
-            {!current || state.paused ? <Play size={18} fill="#fff" /> : <Pause size={18} fill="#fff" />}
+            {state.loading ? (
+              <LoadingSpinner size={18} />
+            ) : (!current || state.paused ? <Play size={18} fill="#fff" /> : <Pause size={18} fill="#fff" />)}
           </button>
 
           <button
