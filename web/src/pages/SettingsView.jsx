@@ -338,7 +338,7 @@ export default function SettingsView({ onNotification }) {
   };
 
   return (
-    <div className="page-body" style={{ maxWidth: 680 }}>
+    <div className="page-body" style={{ maxWidth: 880 }}>
       <div style={{ display: "flex", alignItems: "center", gap: 14, marginBottom: 20 }}>
         <div style={{
           width: 52,
@@ -578,6 +578,10 @@ export default function SettingsView({ onNotification }) {
               Dicoba berurutan kalau node utama gagal tersambung, dan dipakai untuk pencarian
               kalau node utama membalas kosong. Semua bisa diubah kapan saja.
             </p>
+            <div className="lava-node-head" aria-hidden="true">
+              <span>Nama</span><span>Host</span><span>Port</span><span>Password</span>
+              <span>Secure</span><span>Status</span><span>Aksi</span>
+            </div>
             {lavaNodes.map((n, i) => {
               const nodeLabel = `${n.host}:${n.port || 443}`;
               const st = nodeStatus[nodeLabel];
@@ -600,14 +604,6 @@ export default function SettingsView({ onNotification }) {
                     aria-label="Host"
                   />
                   <input
-                    type="password"
-                    className="lava-node-pass"
-                    value={n.password || ""}
-                    onChange={(e) => handleNodeChange(i, { password: e.target.value })}
-                    placeholder={n.hasPassword ? "•••• (tersimpan)" : "password"}
-                    aria-label="Password"
-                  />
-                  <input
                     type="number"
                     className="lava-node-port"
                     value={n.port || 443}
@@ -615,6 +611,15 @@ export default function SettingsView({ onNotification }) {
                     aria-label="Port"
                     title="Port"
                   />
+                  <input
+                    type="password"
+                    className="lava-node-pass"
+                    value={n.password || ""}
+                    onChange={(e) => handleNodeChange(i, { password: e.target.value })}
+                    placeholder={n.hasPassword ? "•••• (tersimpan)" : "password"}
+                    aria-label="Password"
+                  />
+                  
                   <label className="lava-node-secure">
                     <input
                       type="checkbox"
@@ -624,6 +629,10 @@ export default function SettingsView({ onNotification }) {
                     />
                     Secure
                   </label>
+                  <span className="lava-node-connected" style={{ color: isConn ? "#2ecc71" : "var(--fg-muted)" }}>
+                    <span className="lava-node-dot" style={{ background: isConn ? "#2ecc71" : "var(--fg-muted)" }} />
+                    {isConn ? `Terhubung${st.ms ? ` · ${st.ms}ms` : ""}` : "Terputus"}
+                  </span>
                   <button
                     type="button"
                     className="lava-node-del"
@@ -638,10 +647,6 @@ export default function SettingsView({ onNotification }) {
                   >
                     <Trash2 size={14} /> Hapus
                   </button>
-                  <span className="lava-node-connected" style={{ color: isConn ? "#2ecc71" : "var(--fg-muted)" }}>
-                    <span className="lava-node-dot" style={{ background: isConn ? "#2ecc71" : "var(--fg-muted)" }} />
-                    {isConn ? `Terhubung${st.ms ? ` · ${st.ms}ms` : ""}` : "Terputus"}
-                  </span>
                 </div>
               );
             })}
