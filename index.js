@@ -520,15 +520,24 @@ if (VOICE_WATCHDOG_MS > 0) {
             const rt = RuntimeSnapshot();
             if (!rt.guildId || !rt.channelId) return;
 
-            const me = client.user?.id ? client.guilds?.cache?.get(rt.guildId)?.members?.cache?.get(client.user.id) : null;
-            const liveChannel = me?.voice?.channelId || null;
+            // `guild.members.cache.get(me).voice` goes through
+            // GuildMember#voice which returns a FRESH empty VoiceState when the
+            // member is not in the member cache (selfbot-v13 does not always
+            // populate it). That made `liveChannel` null even while the bot sat
+            // in the channel, so the watchdog rejoined every minute and caused
+            // the "rejoin on every song" symptom. Read the voice state cache
+            // directly: it is keyed by user id and always updated by the
+            // gateway's VOICE_STATE_UPDATE.
+            const guild = client.guilds?.cache?.get(rt.guildId);
+            const liveChannel = guild?.voiceStates?.cache?.get(client.user?.id)?.channelId
+                || guild?.members?.cache?.get(client.user?.id)?.voice?.channelId
+                || null;
             if (liveChannel === rt.channelId) return; // already where we belong
 
             // The saved channel may have been deleted by TempVoice while the bot
             // was inside (it is the last member). Re-resolve a live target and
             // persist it, so "stay here forever" keeps working.
             let targetId = rt.channelId;
-            const guild = client.guilds?.cache?.get(rt.guildId);
             if (guild && typeof guild.channels?.fetch === "function") {
                 try { await guild.channels.fetch(); } catch {}
             }

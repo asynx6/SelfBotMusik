@@ -142,6 +142,43 @@ function installVoiceBridge(client) {
         origState(payload);
     };
 
+    /**
+     * Voice packets (op 4 join/leave) that could not be sent because the main
+     * gateway shard was not READY at that moment.
+     *
+     * @discordjs/voice treats `sendPayload() === false` as AdapterUnavailable:
+     * it puts the connection in "disconnected" and never retries by itself.
+     * The old bridge returned false whenever the shard was reconnecting, so a
+     * join issued during a shard reconnect was silently dropped and every
+     * later play() timed out with "Koneksi voice belum siap".
+     *
+     * Queue the packet instead and flush it as soon as the shard is READY.
+     */
+    const pendingPayloads = new Map(); // guildId -> [data]
+
+    function flushPending(guildId = null) {
+        const ids = guildId ? [guildId] : [...pendingPayloads.keys()];
+        for (const gid of ids) {
+            const list = pendingPayloads.get(gid);
+            if (!list || !list.length) continue;
+            const shard = client.guilds.cache.get(gid)?.shard;
+            if (!shard || shard.status !== SHARD_READY) continue;
+            pendingPayloads.delete(gid);
+            for (const data of list) {
+                try { shard.send(data); } catch { continue; }
+                if (data?.op === 4 && data?.d?.channel_id) {
+                    setTimeout(() => { try { bridge.prime(gid); } catch {} }, 0);
+                }
+            }
+        }
+    }
+
+    // The shard may not be in the cache yet at boot (guild not received) —
+    // flush on every readiness transition, not just the first one.
+    for (const ev of ["shardReady", "shardResume", "ready"]) {
+        client.on(ev, () => flushPending());
+    }
+
     const bridge = {
         /**
          * v14-style adapter creator for @discordjs/voice.
@@ -153,11 +190,20 @@ function installVoiceBridge(client) {
         adapterCreator(guildId) {
             return (methods) => {
                 methodsByGuild.set(guildId, methods);
-                const shard = client.guilds.cache.get(guildId)?.shard;
                 return {
                     sendPayload: (data) => {
                         const s = client.guilds.cache.get(guildId)?.shard;
-                        if (!s || s.status !== SHARD_READY) return false;
+                        if (!s) return false;
+                        if (s.status !== SHARD_READY) {
+                            // Shard is reconnecting/resuming: keep the packet
+                            // instead of reporting AdapterUnavailable (which
+                            // @discordjs/voice never retries) and send it the
+                            // moment the shard is READY again.
+                            const list = pendingPayloads.get(guildId) || [];
+                            list.push(data);
+                            pendingPayloads.set(guildId, list);
+                            return true;
+                        }
                         s.send(data);
                         // Join (op 4 with a channel): if Discord already gave
                         // us voice credentials for this guild, prime the new
@@ -171,6 +217,7 @@ function installVoiceBridge(client) {
                     destroy: () => {
                         methodsByGuild.delete(guildId);
                         buffers.delete(guildId);
+                        pendingPayloads.delete(guildId);
                     },
                 };
             };
