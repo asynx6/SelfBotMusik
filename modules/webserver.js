@@ -380,6 +380,12 @@ function buildServer(ctx) {
 
     // === Public API ===
     app.get("/api/state", (_req, res) => {
+        // needsSetup in State is a static boot default; compute it from the
+        // live config like /api/auth/status does, otherwise it stays true
+        // forever even after Lavalink + guild/channel are configured.
+        const rt = ctx.RuntimeSnapshot();
+        const needsSetup = !rt.lavaHost || !rt.lavaPass
+            || !rt.guildId || !rt.channelId;
         if (pc && typeof pc.getSnapshot === "function") {
             ctx.syncStateFromPlayer?.();
             // The player snapshot carries its own `lastError` (a playback
@@ -388,10 +394,10 @@ function buildServer(ctx) {
             // while the bot had never logged in. Keep the two channels separate:
             // playback failures arrive as `playbackError` via syncStateFromPlayer.
             const { lastError: _playbackError, ...playerState } = pc.getSnapshot();
-            return res.json({ ...stateMod.snapshot(), ...playerState });
+            return res.json({ ...stateMod.snapshot(), ...playerState, needsSetup });
         }
         ctx.syncStateFromPlayer();
-        res.json(stateMod.snapshot());
+        res.json({ ...stateMod.snapshot(), needsSetup });
     });
 
     app.get("/api/config", (_req, res) => {
