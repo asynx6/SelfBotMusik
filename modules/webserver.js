@@ -529,7 +529,9 @@ function buildServer(ctx) {
         }
     });
 
-    app.post("/api/disconnect", async (req, res) => {
+    // /api/leave is the name the older dashboard/scripts used; keep it as an
+    // alias of /api/disconnect so a 404 doesn't look like "leave failed".
+    const leaveVC = async (req, res) => {
         try {
             const force = !!(req.body && req.body.force);
             await ctx.leaveVC(force);
@@ -538,7 +540,9 @@ function buildServer(ctx) {
             console.error("api/disconnect:", e);
             res.status(409).json({ error: e.message });
         }
-    });
+    };
+    app.post("/api/disconnect", leaveVC);
+    app.post("/api/leave", leaveVC);
 
     // --- Playback endpoints (single queue owner: PlayerController). ---
     // The legacy Poru queue path is intentionally gone: two queue owners
