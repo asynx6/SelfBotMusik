@@ -17,6 +17,7 @@ const EXPECTED_TABLES = [
     "playlist_tracks",
     "playlists",
     "settings",
+    "track_mappings",
     "tracks",
     "users",
 ];

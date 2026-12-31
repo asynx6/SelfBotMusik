@@ -1,6 +1,7 @@
 "use strict";
 
 const { BaseEngine } = require("./base");
+const matching = require("../track-matching");
 
 /**
  * `poru.resolve` throws the useless
@@ -37,11 +38,22 @@ class LavalinkEngine extends BaseEngine {
      */
     static METADATA_ONLY_SOURCES = new Set(["spotify", "applemusic", "deezer", "tidal", "qobuz", "yandexmusic", "jiosaavn"]);
 
-    constructor({ poru, guildId } = {}) {
+    constructor({ poru, guildId, library = null, streamToken = null, nativeVerifyMs, nativePollMs } = {}) {
         super();
         this.name = "lavalink";
         this.poru = poru;
         this.guildId = guildId;
+        this.library = library;
+        this.streamToken = streamToken || process.env.STREAM_TOKEN || null;
+        // How long to watch playback before deciding a node's native Spotify
+        // stream really produces audio. Injectable so tests stay fast.
+        this._nativeVerifyMs = Number(nativeVerifyMs ?? process.env.LAVALINK_NATIVE_VERIFY_MS ?? 7000);
+        this._nativePollMs = Number(nativePollMs ?? process.env.LAVALINK_NATIVE_POLL_MS ?? 300);
+        this._nodeInfo = null;
+        this._nodeInfoFor = null;
+        // Session id of a node that advertised native metadata mirroring but
+        // never produced audio; skip the 7s probe on later tracks.
+        this._nativeMirrorFailedFor = null;
 
         this._listenersWired = false;
         this._trackEnded = false;
@@ -85,51 +97,144 @@ class LavalinkEngine extends BaseEngine {
     }
 
     /**
-     * Resolve a library row through the node by its original URI (or by
-     * "artist - title" when the row has none).
-     *
-     * This is what makes a track from History / Library playable at all: the
-     * SQLite row stores metadata, not an encoded Lavalink track, so the node
-     * has to look it up again.
+     * True when the track comes from a metadata-only provider (Spotify,
+     * Apple Music, Deezer, …) or its URI points at one. Such a track may be
+     * playable natively if the node mirrors it (verified at playback time) or
+     * must be matched to a playable source via `_findMirror`.
      */
-    _isMetadataOnly(track, trackRow) {
+    _isMetadataSource(track, trackRow) {
         const source = String(
             track?.info?.sourceName || trackRow?.source_name || ""
         ).toLowerCase();
-        if (LavalinkEngine.METADATA_ONLY_SOURCES.has(source)) return true;
-        // lavasrc also serves mirrored tracks under `identifier` schemes it owns.
+        if (matching.isMetadataSourceName(source)) return true;
         const uri = String(track?.info?.uri || trackRow?.uri || "");
-        return /open\.spotify\.com|music\.apple\.com|deezer\.com|tidal\.com|qobuz\.com/i.test(uri);
+        return matching.isMetadataUri(uri);
+    }
+
+    async _getNodeInfo(player) {
+        const rest = player?.node?.rest;
+        const key = player?.node?.sessionId || "node";
+        if (this._nodeInfo && this._nodeInfoFor === key) return this._nodeInfo;
+        if (!rest || typeof rest.get !== "function") return null;
+        try {
+            const info = await rest.get("/v4/info");
+            if (info && typeof info === "object") {
+                this._nodeInfo = info;
+                this._nodeInfoFor = key;
+                return info;
+            }
+        } catch { /* node did not answer /v4/info */ }
+        return null;
+    }
+
+    _nodeAdvertisesSource(info, sourceName) {
+        const want = String(sourceName || "").toLowerCase().replace(/_/g, "");
+        if (!want) return false;
+        const list = Array.isArray(info?.sourceManagers) ? info.sourceManagers : [];
+        return list.some((s) => String(s || "").toLowerCase().replace(/_/g, "") === want);
     }
 
     /**
-     * Resolve a playable stream for a metadata-only track.
-     *
-     * Spotify/Deezer/Apple rows carry metadata plus an `encoded` blob that only
-     * describes the metadata — the node cannot stream it without mirroring
-     * configured. Searching a source the node can decode is the only reliable
-     * fallback, and it is what the dashboard shows anyway (title + artist).
+     * Watch the player for real progress after loading a metadata track.
+     * `updatePlayer` returning 200 only means the node accepted the command;
+     * a node that only has metadata answers OK and sends zero frames. Position
+     * moving is the only proof the native mirror actually streams audio.
      */
-    async _mirrorToPlayable(track, trackRow) {
-        const title = track?.info?.title || trackRow?.title || "";
-        const artist = track?.info?.author || trackRow?.artist || trackRow?.author || "";
-        const query = [artist, title].filter(Boolean).join(" ").trim()
-            || title
-            || track?.info?.uri
-            || trackRow?.uri
-            || "";
-        if (!query) return null;
+    async _verifyPlaybackProgress(player) {
+        const timeout = Math.max(0, Number(this._nativeVerifyMs) || 0);
+        const poll = Math.max(1, Number(this._nativePollMs) || 300);
+        const deadline = Date.now() + timeout;
+        let lastLiveCheck = 0;
+        for (;;) {
+            const cached = typeof player?.position === "number" ? player.position : 0;
+            if (cached >= 500) return true;
+            const now = Date.now();
+            if (now - lastLiveCheck >= Math.max(1000, poll * 4)) {
+                lastLiveCheck = now;
+                try {
+                    const live = await this.getLivePositionMs();
+                    if (Number.isFinite(live) && live >= 500) return true;
+                } catch { /* node has no live-position endpoint */ }
+            }
+            if (now >= deadline) return false;
+            await new Promise((r) => setTimeout(r, Math.min(poll, Math.max(1, deadline - Date.now()))));
+        }
+    }
 
-        for (const source of ["ytsearch", "scsearch"]) {
+    _mappingToTrack(mapping) {
+        if (!mapping?.encoded) return null;
+        return {
+            track: mapping.encoded,
+            info: {
+                title: mapping.title || "Unknown",
+                author: mapping.author || "Unknown",
+                length: mapping.length || 0,
+                uri: mapping.uri || "",
+                identifier: mapping.identifier || "",
+                sourceName: mapping.source || "youtube",
+                isSeekable: true,
+                isStream: false,
+            },
+        };
+    }
+
+    /**
+     * Find a playable mirror for a metadata-only track.
+     *
+     * Queries ISRC first (when known), then ytmsearch / ytsearch / scsearch.
+     * Every candidate is scored on title similarity, artist match and duration
+     * difference; remixes/covers/live/sped-up variants and >5 s duration
+     * mismatches are rejected. When nothing passes this throws a clear error —
+     * playing the wrong song is worse than failing.
+     */
+    async _findMirror(track, trackRow, original) {
+        const queries = matching.buildSearchQueries(original);
+        const candidates = [];
+        for (const { source, query } of queries) {
             try {
                 const res = await safeResolve(this.poru, { query, source, requester: this.requester });
-                if ((res.loadType === "search" || res.loadType === "track") && res.tracks?.length) {
-                    const candidate = res.tracks[0];
-                    if (candidate?.track && !this._isMetadataOnly(candidate, null)) return candidate;
+                if (res && Array.isArray(res.tracks) && res.tracks.length) {
+                    candidates.push(...res.tracks.slice(0, 10));
                 }
             } catch { /* try the next source */ }
+            if (candidates.length >= 30) break;
         }
-        return null;
+
+        const { best, scored } = matching.pickBestCandidate(original, candidates);
+        if (!best) {
+            const tried = scored.slice(0, 3).map((s) =>
+                `"${s.candidate?.info?.title || "?"}" (${s.verdict.reason || "ditolak"})`);
+            throw new Error(
+                `Tidak menemukan versi yang cocok untuk "${original.title || trackRow?.title || "Unknown"}"`
+                + `${original.artistRaw ? ` — ${original.artistRaw}` : ""}: `
+                + `tidak ada mirror/sumber lain yang lolos`
+                + `${tried.length ? ` [${tried.join("; ")}]` : ""}`
+            );
+        }
+
+        const info = best.candidate.info || {};
+        if (trackRow?.id && typeof this.library?.saveMapping === "function") {
+            try {
+                this.library.saveMapping(trackRow.id, {
+                    source: info.sourceName || "",
+                    identifier: info.identifier || "",
+                    uri: info.uri || "",
+                    encoded: best.candidate.track,
+                    title: info.title || "",
+                    author: info.author || "",
+                    length: info.length || 0,
+                    score: Number(best.verdict.score.toFixed(4)),
+                });
+            } catch { /* mapping cache is best-effort */ }
+        }
+
+        console.log(
+            `[lavalink] mirror ${track?.info?.sourceName || trackRow?.source_name || "?"} → ${info.sourceName || "?"} `
+            + `untuk "${original.title || "?"}" → "${info.title || "?"}" `
+            + `(skor ${best.verdict.score.toFixed(2)}, `
+            + `Δdurasi ${best.verdict.durationDiff === null ? "?" : `${Math.round(best.verdict.durationDiff / 1000)}s`})`
+        );
+        return best.candidate;
     }
 
     async _resolveRemote(trackRow) {
@@ -145,13 +250,23 @@ class LavalinkEngine extends BaseEngine {
             );
         }
 
+        const original = matching.extractOriginal(null, trackRow);
         const errors = [];
         for (const query of candidates) {
+            const isUrl = /^https?:\/\//i.test(query);
             try {
                 const res = await safeResolve(this.poru, { query, requester: this.requester });
                 if (res.loadType === "track" && res.tracks?.length) return res.tracks[0];
-                if (res.loadType === "search" && res.tracks?.length) return res.tracks[0];
                 if (res.loadType === "playlist" && res.tracks?.length) return res.tracks[0];
+                if (res.loadType === "search" && res.tracks?.length) {
+                    if (isUrl) return res.tracks[0];
+                    // Text search: take the candidate that actually matches the
+                    // row's title/artist/duration, never blindly tracks[0].
+                    const { best } = matching.pickBestCandidate(original, res.tracks);
+                    if (best) return best.candidate;
+                    errors.push(`${query}: tidak ada kandidat yang cocok`);
+                    continue;
+                }
                 errors.push(`${query}: loadType=${res.loadType}`);
             } catch (e) {
                 errors.push(`${query}: ${e.message}`);
@@ -296,68 +411,89 @@ class LavalinkEngine extends BaseEngine {
         this.lastResolvedEncoded = null;
         let mirrored = false;
 
-        let track;
-        if (trackRow.file_path) {
-            // A downloaded file is only playable through Lavalink when the node
-            // can reach this bot's HTTP stream. A remote/public node resolves
-            // `127.0.0.1` to ITSELF, so the real fix there is to resolve the
-            // original URI (YouTube etc.) instead of the dead loopback URL.
-            // Only stream local files when the node is on this machine.
-            const localNode = this._isLocalNode();
-            if (!localNode) {
-                track = await this._resolveRemote(trackRow);
-            } else {
-                const baseUrl = process.env.STREAM_BASE_URL || `http://127.0.0.1:${Number(process.env.WEB_PORT || 3434)}`;
-                const streamUrl = `${baseUrl}/api/stream/${trackRow.id}`;
-                let loaded = null;
-                try {
-                    const res = await safeResolve(this.poru, { query: streamUrl, requester: this.requester });
-                    if (res && res.loadType === "track" && Array.isArray(res.tracks) && res.tracks.length) {
-                        loaded = res.tracks[0];
-                    }
-                } catch (e) {
-                    console.warn(`[lavalink] stream resolve failed (${streamUrl}): ${e.message}`);
+        const metadataRow = this._isMetadataSource(null, trackRow);
+        const originalFromRow = matching.extractOriginal(null, trackRow);
+
+        // A previously accepted mirror mapping is authoritative: reuse it
+        // before touching the network. Replays of the same row therefore play
+        // the exact same song even if the node's search ranking changes.
+        let mappedTrack = null;
+        if (metadataRow && trackRow?.id && typeof this.library?.getMapping === "function") {
+            try {
+                const mapping = this.library.getMapping(trackRow.id);
+                mappedTrack = mapping ? this._mappingToTrack(mapping) : null;
+                if (mappedTrack) {
+                    console.log(
+                        `[lavalink] mapping cache: "${originalFromRow.title}" → "${mapping.title}" `
+                        + `(skor ${mapping.score ?? "?"})`
+                    );
                 }
-                track = loaded || await this._resolveRemote(trackRow);
-            }
-        } else if (trackRow.encoded || trackRow.track) {
-            track = {
-                track: trackRow.encoded || trackRow.track,
-                info: {
-                    title: trackRow.title || "Unknown",
-                    author: trackRow.artist || trackRow.author || "Unknown",
-                    length: trackRow.duration_ms || trackRow.duration || 0,
-                    uri: trackRow.uri || "",
-                    identifier: trackRow.identifier || "",
-                    isSeekable: true,
-                    isStream: false
-                }
-            };
-        } else if (trackRow.info) {
-            track = trackRow;
-        } else {
-            track = {
-                info: {
-                    title: trackRow.title || "Unknown",
-                    author: trackRow.artist || trackRow.author || "Unknown",
-                    length: trackRow.duration_ms || trackRow.duration || 0,
-                    uri: trackRow.uri || "",
-                    identifier: trackRow.identifier || ""
-                }
-            };
+            } catch { mappedTrack = null; }
         }
 
-        // Poru's Player.play() only calls updatePlayer() when the queued object
-        // carries a base64 `track`. A row from the SQLite library is metadata
-        // only; without resolving it here, play() resolves successfully while
-        // Lavalink is never asked to play anything — the "pesan muncul tapi
-        // tidak nyanyi" symptom.
-        //
-        // Resolving costs a round-trip to a node that may be rate-limiting, so
-        // the controller caches the blob it gets back and later plays need no
-        // network at all (see lastResolvedEncoded below).
-        if (!track?.track) {
-            track = await this._resolveWithRetry(trackRow);
+        let track = mappedTrack || null;
+        if (mappedTrack) mirrored = true;
+
+        if (!track) {
+            if (trackRow.file_path) {
+                // A downloaded file is only playable through Lavalink when the node
+                // can reach this bot's HTTP stream. A remote/public node resolves
+                // `127.0.0.1` to ITSELF, so the real fix there is to resolve the
+                // original URI (YouTube etc.) instead of the dead loopback URL.
+                // Only stream local files when the node is on this machine.
+                const localNode = this._isLocalNode();
+                if (!localNode) {
+                    track = await this._resolveRemote(trackRow);
+                } else {
+                    const baseUrl = process.env.STREAM_BASE_URL || `http://127.0.0.1:${Number(process.env.WEB_PORT || 3434)}`;
+                    const streamUrl = `${baseUrl}/api/stream/${trackRow.id}`
+                        + `${this.streamToken ? `?token=${encodeURIComponent(this.streamToken)}` : ""}`;
+                    let loaded = null;
+                    try {
+                        const res = await safeResolve(this.poru, { query: streamUrl, requester: this.requester });
+                        if (res && res.loadType === "track" && Array.isArray(res.tracks) && res.tracks.length) {
+                            loaded = res.tracks[0];
+                        }
+                    } catch (e) {
+                        console.warn(`[lavalink] stream resolve failed (${streamUrl}): ${e.message}`);
+                    }
+                    track = loaded || await this._resolveRemote(trackRow);
+                }
+            } else if (trackRow.encoded || trackRow.track) {
+                track = {
+                    track: trackRow.encoded || trackRow.track,
+                    info: {
+                        title: trackRow.title || "Unknown",
+                        author: trackRow.artist || trackRow.author || "Unknown",
+                        length: trackRow.duration_ms || trackRow.duration || 0,
+                        uri: trackRow.uri || "",
+                        identifier: trackRow.identifier || "",
+                        isSeekable: true,
+                        isStream: false
+                    }
+                };
+            } else if (trackRow.info) {
+                track = trackRow;
+            } else {
+                track = {
+                    info: {
+                        title: trackRow.title || "Unknown",
+                        author: trackRow.artist || trackRow.author || "Unknown",
+                        length: trackRow.duration_ms || trackRow.duration || 0,
+                        uri: trackRow.uri || "",
+                        identifier: trackRow.identifier || ""
+                    }
+                };
+            }
+
+            // Poru's Player.play() only calls updatePlayer() when the queued object
+            // carries a base64 `track`. A row from the SQLite library is metadata
+            // only; without resolving it here, play() resolves successfully while
+            // Lavalink is never asked to play anything — the "pesan muncul tapi
+            // tidak nyanyi" symptom.
+            if (!track?.track) {
+                track = await this._resolveWithRetry(trackRow);
+            }
         }
 
         if (!track?.track) {
@@ -367,93 +503,94 @@ class LavalinkEngine extends BaseEngine {
             );
         }
 
-        // A metadata-only track (Spotify & friends on a node without mirroring)
-        // must be swapped for something the node can actually stream BEFORE it
-        // is loaded. Otherwise updatePlayer succeeds, Lavalink sends no frames,
-        // and the user gets "audio tidak keluar" for a perfectly healthy node.
-        if (this._isMetadataOnly(track, trackRow)) {
-            const mirror = await this._mirrorToPlayable(track, trackRow);
-            if (!mirror?.track) {
-                throw new Error(
-                    `Tidak bisa memutar "${trackRow.title || track?.info?.title || "Unknown"}": `
-                    + `sumber ${track?.info?.sourceName || trackRow.source_name || "?"} hanya metadata — `
-                    + `node Lavalink tidak punya mirror/sumber lain yang bisa di-stream. `
-                    + `Aktifkan mirroring di node, atau unduh lagunya untuk diputar offline.`
-                );
-            }
-            console.log(
-                `[lavalink] mirror ${track?.info?.sourceName || "?"} → ${mirror.info?.sourceName || "?"} `
-                + `untuk "${trackRow.title || track?.info?.title || "?"}"`
-            );
-            track = mirror;
-            mirrored = true;
-        }
+        const original = matching.extractOriginal(track, trackRow);
+        const metadataSource = metadataRow || this._isMetadataSource(track, trackRow);
 
         // Play the track DIRECTLY through the node instead of pushing it onto
-        // Poru's own player.queue.
-        //
-        // Poru's queue is a second scheduler running beside ours: every
-        // engine.play() appended a track, and Poru replays those leftovers on
-        // every TrackEndEvent regardless of what the controller wants. The tail
-        // of a long session was a burst of tracks firing back to back, then
-        // silence. One owner of the queue is enough — ours.
-        const encoded = track.track;
-        if (process.env.DEBUG_TRACK === "1") {
-            console.log(
-                `[lavalink] load "${trackRow.title || "?"}" → `
-                + `${track.info?.title || "?"} | ${track.info?.identifier || "?"} | `
-                + `${String(encoded || "").slice(0, 24)}… | session=${player.node?.sessionId || "?"}`
-            );
-        }
+        // Poru's own player.queue (Poru's queue is a second scheduler).
         if (player.node?.rest?.updatePlayer) {
-            // Set the track BEFORE updatePlayer. Lavalink's TrackStartEvent
-            // travels over the WebSocket and can arrive before the HTTP reply
-            // resolves; Poru emits `trackStart` with `player.currentTrack`,
-            // which was still null at that moment — the log showed
-            // "Now playing: ?" and the dashboard briefly had no title.
-            player.position = 0;
-            player.isPlaying = true;
-            player.paused = false;
-            player.currentTrack = track;
-            // Drop anything Poru queued earlier so it cannot replay later.
-            if (player.queue) {
-                try {
-                    if (typeof player.queue.clear === "function") player.queue.clear();
-                    player.queue.length = 0;
-                } catch { /* best effort */ }
-            }
-            // `paused: false` is mandatory, not cosmetic. Lavalink keeps the
-            // pause flag on the player, and this call only replaces the track:
-            // if the player was paused before (pause button, or a stop/resume
-            // race), EVERY later track loads fine, reports playing, and sends
-            // zero audio frames. Measured cause of 317 "Audio tidak keluar"
-            // stalls across 134 tracks on an otherwise healthy node.
-            try {
+            const load = async (candidate) => {
+                // Set the track BEFORE updatePlayer: TrackStartEvent can arrive
+                // before the HTTP reply resolves and Poru emits it with
+                // player.currentTrack (was null → "Now playing: ?").
+                player.position = 0;
+                player.isPlaying = true;
+                player.paused = false;
+                player.currentTrack = candidate;
+                if (player.queue) {
+                    try {
+                        if (typeof player.queue.clear === "function") player.queue.clear();
+                        player.queue.length = 0;
+                    } catch { /* best effort */ }
+                }
+                // `paused: false` is mandatory: Lavalink keeps the pause flag on
+                // the player and a paused player loads every later track but
+                // sends zero audio frames.
                 await player.node.rest.updatePlayer({
                     guildId: this.guildId,
-                    data: { track: { encoded }, paused: false },
+                    data: { track: { encoded: candidate.track }, paused: false },
                 });
-            } catch (e) {
-                // A cached encoded blob can go stale (video removed, node
-                // rebuilt its source). Drop it and resolve once more instead of
-                // skipping a track that is perfectly available.
-                if (!trackRow.encoded) throw e;
-                console.warn(`[lavalink] encoded cache ditolak node (${e.message}) — resolve ulang`);
-                delete trackRow.encoded;
+            };
+
+            if (metadataSource) {
+                let loaded = false;
+                if (mappedTrack) {
+                    try {
+                        await load(mappedTrack);
+                        loaded = true;
+                        mirrored = true;
+                    } catch (e) {
+                        // Stale mapping (video removed / node changed): drop it
+                        // and resolve again from scratch.
+                        console.warn(`[lavalink] mapping cache ditolak node (${e.message}) — resolve ulang`);
+                        try { this.library?.deleteMapping?.(trackRow.id); } catch {}
+                        mirrored = false;
+                    }
+                }
+                if (!loaded) {
+                    const sourceKey = String(track?.info?.sourceName || trackRow.source_name || "").toLowerCase();
+                    const nodeKey = player?.node?.sessionId || "node";
+                    const info = await this._getNodeInfo(player);
+                    let nativeOk = false;
+                    if (this._nodeAdvertisesSource(info, sourceKey)
+                        && this._nativeMirrorFailedFor !== nodeKey) {
+                        await load(track);
+                        nativeOk = await this._verifyPlaybackProgress(player);
+                        if (nativeOk) {
+                            console.log(`[lavalink] native mirror ${sourceKey} → "${original.title}" (posisi bergerak)`);
+                        } else {
+                            this._nativeMirrorFailedFor = nodeKey;
+                            console.warn(`[lavalink] native ${sourceKey} tidak menghasilkan audio untuk "${original.title}" — cari mirror`);
+                        }
+                    }
+                    if (!nativeOk) {
+                        const mirror = await this._findMirror(track, trackRow, original);
+                        track = mirror;
+                        mirrored = true;
+                        await load(track);
+                    }
+                }
+                // Metadata rows never cache their encoded blob in tracks.encoded:
+                // a native blob is node-specific and a mirror blob belongs to a
+                // different source. Consistency is owned by track_mappings.
                 this.lastResolvedEncoded = null;
-                track = await this._resolveWithRetry(trackRow);
-                player.currentTrack = track;
-                await player.node.rest.updatePlayer({
-                    guildId: this.guildId,
-                    data: { track: { encoded: track.track }, paused: false },
-                });
-                mirrored = false;
+            } else {
+                try {
+                    await load(track);
+                } catch (e) {
+                    // A cached encoded blob can go stale (video removed, node
+                    // rebuilt its source). Drop it and resolve once more instead
+                    // of skipping a track that is perfectly available.
+                    if (!trackRow.encoded) throw e;
+                    console.warn(`[lavalink] encoded cache ditolak node (${e.message}) — resolve ulang`);
+                    delete trackRow.encoded;
+                    this.lastResolvedEncoded = null;
+                    track = await this._resolveWithRetry(trackRow);
+                    await load(track);
+                    mirrored = false;
+                }
+                if (!mirrored) this.lastResolvedEncoded = track.track || null;
             }
-            // Remember what the node accepted so the controller can cache it.
-            // Skipped for mirrored tracks: the blob belongs to a different
-            // source than the row (Spotify row → YouTube audio), and caching it
-            // would pin the row to a mirror that may not exist later.
-            if (!mirrored) this.lastResolvedEncoded = track.track || null;
         } else if (typeof player.play === "function") {
             // Fallback for mocks / older Poru without a reachable rest client.
             if (player.queue && typeof player.queue.add === "function") {

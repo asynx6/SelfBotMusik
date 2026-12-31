@@ -540,27 +540,37 @@ function buildServer(ctx) {
         }
     });
 
-    // --- Legacy dashboard endpoints, routed through PlayerController when available. ---
+    // --- Playback endpoints (single queue owner: PlayerController). ---
+    // The legacy Poru queue path is intentionally gone: two queue owners
+    // drifted apart. If the controller is unavailable these routes fail
+    // loudly instead of silently using a second scheduler.
     app.post("/api/play", async (req, res) => {
         try {
             const query = req.body?.query || "";
             const requester = req.body?.requester || "Web";
             if (!query) return res.status(400).json({ error: "Query required" });
-            if (pc) {
-                if (typeof searchTracksFn !== "function") {
-                    return res.status(400).json({ error: "Search service unavailable" });
-                }
-                const tracks = await searchTracksFn(query, requester);
-                if (!tracks || !tracks.length) return res.status(400).json({ error: "No results" });
-                for (const info of tracks) lib.upsertFromLavalink(info);
-                const rows = tracks.map((info) => lib.findBySourceKey(`${info.sourceName}:${info.identifier}`))
-                    .filter(Boolean);
-                // "Putar" means play now, not append to the end of the queue.
-                const r = await pc.playNow(rows, requester);
-                return res.json({ ok: true, track: r });
+            if (!pc) return res.status(503).json({ error: "Player controller not available" });
+            if (typeof searchTracksFn !== "function") {
+                return res.status(400).json({ error: "Search service unavailable" });
             }
-            const r = await ctx.enqueue(query, requester);
-            res.json({ ok: true, track: r });
+            // `all: true`: a playlist/album link must return every track, not
+            // just its first song.
+            const tracks = await searchTracksFn(query, requester, { all: true });
+            if (!tracks || !tracks.length) return res.status(400).json({ error: "No results" });
+            const rows = [];
+            for (const info of tracks) {
+                // One malformed row must not abort the rest of a playlist.
+                try {
+                    const row = lib.upsertFromLavalink(info);
+                    if (row) rows.push(row);
+                } catch (e) {
+                    console.warn("api/play: skipping malformed track:", e.message);
+                }
+            }
+            if (!rows.length) return res.status(400).json({ error: "No playable tracks" });
+            // "Putar" means play now, not append to the end of the queue.
+            const r = await pc.playNow(rows, requester);
+            return res.json({ ok: true, track: r });
         } catch (e) {
             console.error("api/play:", e.message);
             res.status(400).json({ error: e.message });
@@ -569,70 +579,63 @@ function buildServer(ctx) {
 
     app.post("/api/skip", async (_req, res) => {
         try {
-            if (pc) return res.json({ ok: true, ...(await pc.next()) ?? {} });
-            res.json(await ctx.skipTrack());
+            if (!pc) return res.status(503).json({ error: "Player controller not available" });
+            // skip() advances exactly one track even in TRACK loop; next()
+            // is reserved for natural track-end events (which must honour
+            // TRACK loop).
+            const r = typeof pc.skip === "function" ? await pc.skip() : await pc.next();
+            return res.json({ ok: true, ...(r || {}) });
         } catch (e) { res.status(400).json({ error: e.message }); }
     });
 
     app.post("/api/stop", async (_req, res) => {
         try {
-            if (pc) {
-                await pc.stop();
-                // Match legacy Stop behavior: also leave the voice channel.
-                try { await ctx.leaveVC(true); } catch {}
-                return res.json({ ok: true });
-            }
-            await ctx.stopAll(false);
+            if (!pc) return res.status(503).json({ error: "Player controller not available" });
+            await pc.stop();
+            // Match legacy Stop behavior: also leave the voice channel.
             try { await ctx.leaveVC(true); } catch {}
-            res.json({ ok: true });
+            return res.json({ ok: true });
         }
         catch (e) { res.status(400).json({ error: e.message }); }
     });
 
     app.post("/api/pause", async (_req, res) => {
         try {
-            if (pc) return res.json({ ok: true, ...(await pc.togglePause()) });
-            if (!ctx.getPlayer()) return res.json({ ok: true, paused: false, note: "no player" });
-            const r = await ctx.togglePause();
-            res.json({ ok: true, ...r });
+            if (!pc) return res.status(503).json({ error: "Player controller not available" });
+            return res.json({ ok: true, ...(await pc.togglePause()) });
         } catch (e) { res.status(400).json({ error: e.message }); }
     });
 
     app.post("/api/volume", async (req, res) => {
         try {
-            if (pc) return res.json({ ok: true, ...(await pc.setVolume(req.body?.volume ?? 100)) });
-            const r = await ctx.setVolume(req.body?.volume ?? 100);
-            res.json({ ok: true, ...r });
+            if (!pc) return res.status(503).json({ error: "Player controller not available" });
+            return res.json({ ok: true, ...(await pc.setVolume(req.body?.volume ?? 100)) });
         } catch (e) { res.status(400).json({ error: e.message }); }
     });
 
     app.post("/api/loop", async (req, res) => {
         try {
+            if (!pc) return res.status(503).json({ error: "Player controller not available" });
             const explicit = (req.body && Number.isInteger(req.body.mode));
-            if (pc) {
-                const r = explicit ? pc.setLoop(req.body.mode) : pc.cycleLoop();
-                return res.json({ ok: true, ...r });
-            }
-            const r = explicit ? await ctx.setLoop(req.body.mode) : await ctx.cycleLoop();
-            res.json({ ok: true, ...r });
+            const r = explicit ? pc.setLoop(req.body.mode) : pc.cycleLoop();
+            return res.json({ ok: true, ...r });
         } catch (e) { res.status(400).json({ error: e.message }); }
     });
 
     app.post("/api/clear", async (_req, res) => {
         try {
-            if (pc) return res.json({ ok: true, ...pc.clearQueue() });
-            res.json({ ok: true, ...(await ctx.clearQueue()) });
+            if (!pc) return res.status(503).json({ error: "Player controller not available" });
+            return res.json({ ok: true, ...pc.clearQueue() });
         } catch (e) { res.status(400).json({ error: e.message }); }
     });
 
     app.delete("/api/queue/:idx", async (req, res) => {
         try {
+            if (!pc) return res.status(503).json({ error: "Player controller not available" });
             const idx = Number(req.params.idx);
             // Dashboard indices start at the current track (0); the controller
             // keeps played entries internally for QUEUE loop / history.
-            if (pc) return res.json({ ok: true, ...pc.removeAt(pc.fromUiIndex(idx)) });
-            const r = await ctx.removeAt(idx);
-            res.json({ ok: true, ...r });
+            return res.json({ ok: true, ...pc.removeAt(pc.fromUiIndex(idx)) });
         } catch (e) { res.status(400).json({ error: e.message }); }
     });
 
@@ -1035,7 +1038,13 @@ function buildServer(ctx) {
 
     // === HTTP + WS ===
     const server = http.createServer(app);
-    const wss = new WebSocketServer({ server });
+    // The dashboard socket carries the same state as /api/state; reject
+    // upgrades without a valid session cookie (upgrade requests bypass
+    // cookie-parser, so read the raw header).
+    const wss = new WebSocketServer({
+        server,
+        verifyClient: (info) => auth.verifyCookieHeader(info.req?.headers?.cookie),
+    });
     ctx.wss = wss;
     broadcaster.attach(wss);
     // (Removed unused seq counter — the WebSocket payload already carries 'tag'.)
@@ -1052,42 +1061,85 @@ function buildServer(ctx) {
     stateMod.emitter.on("tick", () => broadcaster.request("tick"));
 
     // Streaming endpoint for local library files (used by internal Lavalink playback)
+    const STREAM_CONTENT_TYPES = {
+        webm: "audio/webm",
+        ogg: "audio/ogg",
+        opus: "audio/ogg",
+        oga: "audio/ogg",
+        mp3: "audio/mpeg",
+        m4a: "audio/mp4",
+        aac: "audio/aac",
+        wav: "audio/wav",
+        flac: "audio/flac",
+    };
     app.get("/api/stream/:id", (req, res) => {
         try {
+            // This endpoint bypasses the JWT middleware so a Lavalink node
+            // (even in another container) can fetch audio. Keep it closed to
+            // the public: loopback, valid session cookie, or the HMAC token
+            // embedded in stream URLs by LavalinkEngine.
+            const isLoopback = ["127.0.0.1", "::1", "::ffff:127.0.0.1"]
+                .includes(req.socket?.remoteAddress);
+            const tokenOk = typeof req.query.token === "string"
+                && req.query.token === auth.streamToken();
+            if (!isLoopback && !tokenOk && !auth.verifyToken(req)) {
+                return res.status(401).send("Unauthorized");
+            }
             const id = Number(req.params.id);
             if (!Number.isInteger(id)) return res.status(400).send("Invalid track ID");
             const row = lib.getById(id);
             if (!row || !row.file_path) return res.status(404).send("File not found");
             const filePath = lib.resolveFilePath(row.file_path);
-            if (!require("fs").existsSync(filePath)) return res.status(404).send("File missing on disk");
-
             const fs = require("fs");
+            if (!fs.existsSync(filePath)) return res.status(404).send("File missing on disk");
+
             const stat = fs.statSync(filePath);
             const fileSize = stat.size;
+            const contentType = STREAM_CONTENT_TYPES[String(row.format || "").toLowerCase()] || "audio/mpeg";
             const range = req.headers.range;
 
             if (range) {
-                const parts = range.replace(/bytes=/, "").split("-");
-                const start = parseInt(parts[0], 10);
-                const end = parts[1] ? parseInt(parts[1], 10) : fileSize - 1;
+                const m = /^bytes=(\d*)-(\d*)$/.exec(String(range).trim());
+                if (!m || (m[1] === "" && m[2] === "")) {
+                    res.writeHead(416, { "Content-Range": `bytes */${fileSize}` });
+                    return res.end();
+                }
+                let start;
+                let end;
+                if (m[1] === "") {
+                    // Suffix range: last N bytes.
+                    const suffix = parseInt(m[2], 10);
+                    start = Math.max(0, fileSize - suffix);
+                    end = fileSize - 1;
+                } else {
+                    start = parseInt(m[1], 10);
+                    end = m[2] === "" ? fileSize - 1 : parseInt(m[2], 10);
+                }
+                if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0
+                    || start >= fileSize || end < start) {
+                    res.writeHead(416, { "Content-Range": `bytes */${fileSize}` });
+                    return res.end();
+                }
+                if (end >= fileSize) end = fileSize - 1;
                 const chunksize = (end - start) + 1;
                 const file = fs.createReadStream(filePath, { start, end });
-                const head = {
+                file.on("error", () => { try { res.destroy(); } catch {} });
+                res.writeHead(206, {
                     "Content-Range": `bytes ${start}-${end}/${fileSize}`,
                     "Accept-Ranges": "bytes",
                     "Content-Length": chunksize,
-                    "Content-Type": row.format === "webm" ? "audio/webm" : (row.format === "ogg" || row.format === "opus" ? "audio/ogg" : "audio/mpeg"),
-                };
-                res.writeHead(206, head);
+                    "Content-Type": contentType,
+                });
                 file.pipe(res);
             } else {
-                const head = {
+                res.writeHead(200, {
                     "Content-Length": fileSize,
-                    "Content-Type": row.format === "webm" ? "audio/webm" : (row.format === "ogg" || row.format === "opus" ? "audio/ogg" : "audio/mpeg"),
+                    "Content-Type": contentType,
                     "Accept-Ranges": "bytes",
-                };
-                res.writeHead(200, head);
-                fs.createReadStream(filePath).pipe(res);
+                });
+                const file = fs.createReadStream(filePath);
+                file.on("error", () => { try { res.destroy(); } catch {} });
+                file.pipe(res);
             }
         } catch (e) {
             console.error("api/stream error:", e.message);

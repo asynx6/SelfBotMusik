@@ -137,6 +137,58 @@ function attachEncoded(id, encoded) {
     return getById(id);
 }
 
+function getMapping(trackId) {
+    if (!trackId) return null;
+    try {
+        return db.prepare("SELECT * FROM track_mappings WHERE track_id = ?").get(trackId) || null;
+    } catch {
+        return null; // table missing on an old/minimal schema
+    }
+}
+
+function saveMapping(trackId, mapping) {
+    if (!trackId || !mapping || !mapping.encoded) return null;
+    try {
+        db.prepare(`
+            INSERT INTO track_mappings (track_id, source, identifier, uri, encoded, title, author, length, score, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(track_id) DO UPDATE SET
+                source = excluded.source,
+                identifier = excluded.identifier,
+                uri = excluded.uri,
+                encoded = excluded.encoded,
+                title = excluded.title,
+                author = excluded.author,
+                length = excluded.length,
+                score = excluded.score,
+                created_at = excluded.created_at
+        `).run(
+            trackId,
+            mapping.source || "",
+            mapping.identifier || "",
+            mapping.uri || "",
+            mapping.encoded,
+            mapping.title || "",
+            mapping.author || "",
+            Number(mapping.length) || 0,
+            Number.isFinite(Number(mapping.score)) ? Number(mapping.score) : null,
+            Date.now()
+        );
+        return getMapping(trackId);
+    } catch {
+        return null;
+    }
+}
+
+function deleteMapping(trackId) {
+    if (!trackId) return false;
+    try {
+        return db.prepare("DELETE FROM track_mappings WHERE track_id = ?").run(trackId).changes > 0;
+    } catch {
+        return false;
+    }
+}
+
 function list({ query, filter = "all", limit = 50, offset = 0 } = {}) {
     const conditions = [];
     const params = [];
@@ -277,6 +329,9 @@ async function freeDiskBytes(dir) {
 module.exports = {
     upsertFromLavalink,
     attachEncoded,
+    getMapping,
+    saveMapping,
+    deleteMapping,
     getById,
     list,
     attachFile,

@@ -26,7 +26,26 @@ process.on("unhandledRejection", (reason) => {
     console.error("⚠️  unhandledRejection:", reason?.message || reason);
 });
 
-const db = require("./modules/database");
+let db;
+try {
+    db = require("./modules/database");
+} catch (err) {
+    // Native module compiled for another Node major (e.g. `npm rebuild` was
+    // run with a different Node than `npm start`). Fail with the exact fix
+    // instead of a raw "was compiled against a different Node.js version".
+    if (err && err.code === "ERR_DLOPEN_FAILED" && /NODE_MODULE_VERSION/.test(err.message)) {
+        const compiled = (err.message.match(/using\s+NODE_MODULE_VERSION\s+(\d+)/) || [])[1];
+        const required = (err.message.match(/requires\s+NODE_MODULE_VERSION\s+(\d+)/) || [])[1];
+        console.error("\n❌ better-sqlite3 tidak cocok dengan Node.js yang menjalankan bot.");
+        console.error(`   Node aktif: ${process.version} (ABI ${required || process.versions.modules}), binary better-sqlite3: ABI ${compiled || "?"}`);
+        console.error("   Perbaiki dengan Node yang sama seperti `npm start`:");
+        console.error("     npm rebuild better-sqlite3");
+        console.error("   atau: cd node_modules/better-sqlite3 && npx prebuild-install");
+        console.error("   (cek `node -v` vs `npm -v` — kalau beda instalasi, pakai path Node yang sama)\n");
+        process.exit(1);
+    }
+    throw err;
+}
 
 const cfgMod = require("./modules/config");
 const { getDiscordToken } = cfgMod;
@@ -501,15 +520,24 @@ if (VOICE_WATCHDOG_MS > 0) {
             const rt = RuntimeSnapshot();
             if (!rt.guildId || !rt.channelId) return;
 
-            const me = client.user?.id ? client.guilds?.cache?.get(rt.guildId)?.members?.cache?.get(client.user.id) : null;
-            const liveChannel = me?.voice?.channelId || null;
+            // `guild.members.cache.get(me).voice` goes through
+            // GuildMember#voice which returns a FRESH empty VoiceState when the
+            // member is not in the member cache (selfbot-v13 does not always
+            // populate it). That made `liveChannel` null even while the bot sat
+            // in the channel, so the watchdog rejoined every minute and caused
+            // the "rejoin on every song" symptom. Read the voice state cache
+            // directly: it is keyed by user id and always updated by the
+            // gateway's VOICE_STATE_UPDATE.
+            const guild = client.guilds?.cache?.get(rt.guildId);
+            const liveChannel = guild?.voiceStates?.cache?.get(client.user?.id)?.channelId
+                || guild?.members?.cache?.get(client.user?.id)?.voice?.channelId
+                || null;
             if (liveChannel === rt.channelId) return; // already where we belong
 
             // The saved channel may have been deleted by TempVoice while the bot
             // was inside (it is the last member). Re-resolve a live target and
             // persist it, so "stay here forever" keeps working.
             let targetId = rt.channelId;
-            const guild = client.guilds?.cache?.get(rt.guildId);
             if (guild && typeof guild.channels?.fetch === "function") {
                 try { await guild.channels.fetch(); } catch {}
             }
@@ -857,13 +885,14 @@ function serializeTrack(t, isCurrent) {
     };
 }
 async function stopAll() {
-    // playerMod.stopAll() only patches State. Without clearing the controller,
-    // its next state emit resurrects a stale "playing" track (silent playback
-    // in the UI) after a settings save or node cycle.
+    // PlayerController is the single queue owner. The old code also called
+    // playerMod.stopAll() (Poru's own queue) right after, so two schedulers
+    // were stopped/patched independently and could disagree about state.
     if (playerController) {
         try { await playerController.stop(); } catch (e) {
             console.warn("controller stop:", e.message);
         }
+        return;
     }
     return playerMod.stopAll(poru, runtimeMod.Runtime);
 }
@@ -886,7 +915,12 @@ try {
             if (g && runtimeMod.Runtime.channelId && !poru.players.get(g)) {
                 await joinVC(g, runtimeMod.Runtime.channelId);
             }
-            return new LavalinkEngine({ poru, guildId: g });
+            return new LavalinkEngine({
+                poru,
+                guildId: g,
+                library,
+                streamToken: auth.streamToken(),
+            });
         },
         createLocalEngine: ({ channelId } = {}) => new LocalEngine({
             client,
@@ -979,15 +1013,10 @@ const ctx = {
     get intentionalDisconnect() { return intentionalDisconnect; },
     syncStateFromPlayer,
     getPlayer: () => { try { return poru.players.get(RuntimeSnapshot().guildId) || null; } catch { return null; } },
-    enqueue: (q, r) => playerMod.enqueue(poru, q, r, ensurePoru, joinVC, runtimeMod.Runtime),
-    skipTrack: () => playerMod.skipTrack(poru, runtimeMod.Runtime),
+    // Playback is owned exclusively by PlayerController. Legacy
+    // playerMod.enqueue/skipTrack/etc. are intentionally NOT exposed here:
+    // two queue owners (ours + Poru's) drifted apart.
     stopAll,
-    togglePause: () => playerMod.togglePause(poru, runtimeMod.Runtime),
-    setVolume: (v) => playerMod.setVolume(poru, runtimeMod.Runtime, v),
-    cycleLoop: () => playerMod.cycleLoop(),
-    setLoop: (m) => playerMod.setLoop(m),
-    removeAt: (i) => playerMod.removeAt(poru, runtimeMod.Runtime, i),
-    clearQueue: () => playerMod.clearQueue(poru, runtimeMod.Runtime),
     applyRuntimeConfig: (p) => runtimeMod.applyRuntimeConfig(p, {
         ensurePoru,
         leaveVC,
@@ -1116,7 +1145,8 @@ discordMod.wireSafetyEvents(client, {
             if (playerController) {
                 result = await playerController.enqueue(rows, requester);
             } else {
-                await ctx.enqueue(query, requester);
+                // Single queue owner: never fall back to Poru's own queue.
+                return { error: "Player controller belum siap — coba lagi sebentar" };
             }
             return {
                 ok: true,

@@ -126,6 +126,25 @@ class PlayerController extends EventEmitter {
         this._switching = false;
         // Serializes engine handoffs (see _activateEngine).
         this._engineChain = null;
+        // Serializes track transitions (skip/next/jump/playNow/stop/stall):
+        // rapid skip clicks, track-end events and the stall watchdog must
+        // never run playCurrent() concurrently.
+        this._transitionChain = null;
+        // Manual skips currently queued/in-flight. A natural "end" event that
+        // lands in this window belongs to the track being skipped — advancing
+        // for both would skip two tracks for one click.
+        this._pendingSkips = 0;
+    }
+
+    /**
+     * Run a track transition exclusively. Every entry point that may change
+     * the current track goes through here; internal helpers (playCurrent,
+     * _skipForward, _stopInternal) assume they already hold the lock.
+     */
+    _runTransition(fn) {
+        const next = (this._transitionChain || Promise.resolve()).then(fn, fn);
+        this._transitionChain = next.catch(() => {});
+        return next;
     }
 
     _hasLocalFile(track) {
@@ -305,6 +324,10 @@ class PlayerController extends EventEmitter {
             // skipped too, which cascades through the whole queue.
             if (reason === "replaced" || reason === "cleanup") return;
 
+            // A manual skip is already handling the advance; a natural end in
+            // the same window must not advance a second time.
+            if (this._pendingSkips > 0) return;
+
             // Re-entrancy guard: trackEnd + watchdog + an explicit skip can all
             // land in the same tick. Only the first switch wins.
             if (this._switching) return;
@@ -351,7 +374,11 @@ class PlayerController extends EventEmitter {
         this.emit("change", snap);
     }
 
-    async enqueue(tracks, requester = "—") {
+    enqueue(tracks, requester = "—") {
+        return this._runTransition(() => this._enqueueInternal(tracks, requester));
+    }
+
+    async _enqueueInternal(tracks, requester = "—") {
         const list = Array.isArray(tracks) ? tracks : (tracks ? [tracks] : []);
         if (list.length === 0) {
             throw new Error("No tracks provided to enqueue");
@@ -390,13 +417,17 @@ class PlayerController extends EventEmitter {
      * one (top of the dashboard queue); anything that was waiting stays behind
      * it, and the engine/voice session is reused so the bot never leaves VC.
      */
-    async playNow(tracks, requester = "Web") {
+    playNow(tracks, requester = "Web") {
+        return this._runTransition(() => this._playNowInternal(tracks, requester));
+    }
+
+    async _playNowInternal(tracks, requester = "Web") {
         const list = Array.isArray(tracks) ? tracks : (tracks ? [tracks] : []);
         if (!list.length) throw new Error("No tracks provided to play");
 
-        // Nothing is playing: enqueue() already starts playback immediately.
+        // Nothing is playing: enqueue already starts playback immediately.
         if (!this.currentEngine || this.currentIndex < 0 || this.currentIndex >= this.queue.length) {
-            return await this.enqueue(list, requester);
+            return await this._enqueueInternal(list, requester);
         }
 
         const items = list.map((track) => ({ track, requester }));
@@ -453,7 +484,7 @@ class PlayerController extends EventEmitter {
     async playCurrent() {
         this._compactQueue();
         if (this.currentIndex < 0 || this.currentIndex >= this.queue.length) {
-            await this.stop();
+            await this._stopInternal();
             return;
         }
 
@@ -539,7 +570,7 @@ class PlayerController extends EventEmitter {
     // item that just failed (e.g. single-track queue), stop instead of looping.
     async _skipForward(failedItem = null) {
         if (this.queue.length === 0) {
-            await this.stop();
+            await this._stopInternal();
             return;
         }
         this.currentIndex++;
@@ -547,19 +578,23 @@ class PlayerController extends EventEmitter {
             await this.playCurrent();
         } else if (this.loop === LOOP_MODES.QUEUE) {
             if (failedItem && this.queue[0] === failedItem) {
-                await this.stop();
+                await this._stopInternal();
                 return;
             }
             this.currentIndex = 0;
             await this.playCurrent();
         } else {
-            await this.stop();
+            await this._stopInternal();
         }
     }
 
-    async next() {
+    next() {
+        return this._runTransition(() => this._nextInternal());
+    }
+
+    async _nextInternal() {
         if (this.queue.length === 0) {
-            await this.stop();
+            await this._stopInternal();
             return;
         }
 
@@ -605,10 +640,65 @@ class PlayerController extends EventEmitter {
                 console.error("Autoplay error:", e.message);
             }
         }
-        await this.stop();
+        await this._stopInternal();
     }
 
-    async jumpTo(index) {
+    /**
+     * User-initiated skip ("next track"). Unlike `next()` (natural track end),
+     * skip bypasses TRACK loop: pressing skip in TRACK loop must advance one
+     * track instead of replaying the same song. The loop mode itself stays
+     * TRACK and applies to the new track when it ends.
+     */
+    skip() {
+        this._pendingSkips += 1;
+        return this._runTransition(() => this._skipInternal())
+            .finally(() => { this._pendingSkips = Math.max(0, this._pendingSkips - 1); });
+    }
+
+    async _skipInternal() {
+        if (this.queue.length === 0) {
+            await this._stopInternal();
+            return { skipped: false };
+        }
+
+        if (this.loop === LOOP_MODES.QUEUE) {
+            this._rotateCurrentToEnd();
+            await this.playCurrent();
+            return { skipped: true };
+        }
+
+        const upcoming = this.currentIndex + 1;
+        if (upcoming < this.queue.length) {
+            this.currentIndex = upcoming;
+            await this.playCurrent();
+            return { skipped: true };
+        }
+
+        // Last track: autoplay next (if enabled) or stop — never replay the
+        // track the user just skipped.
+        if (this.autoplayEnabled && this._onTrackEndAutoplay) {
+            const lastTrack = this.queue[this.currentIndex]?.track || null;
+            try {
+                const nextTrack = await this._onTrackEndAutoplay(lastTrack);
+                if (nextTrack) {
+                    this.queue.push({ track: nextTrack, requester: "Autoplay" });
+                    this.currentIndex = this.queue.length - 1;
+                    await this.playCurrent();
+                    return { skipped: true };
+                }
+            } catch (e) {
+                console.error("Autoplay error:", e.message);
+            }
+        }
+        await this._stopInternal();
+        return { skipped: false };
+    }
+
+    jumpTo(index) {
+        return this._runTransition(() => this._jumpToInternal(index));
+    }
+
+    async _jumpToInternal(index) {
         const idx = Number(index);
         if (!Number.isInteger(idx) || idx < 0 || idx >= this.queue.length) {
             throw new RangeError("Index out of range");
@@ -641,8 +731,10 @@ class PlayerController extends EventEmitter {
         // A reload starts a new watchdog; the old interval must not act on the
         // track it was created for.
         const gen = ++this._stallGen;
+        let handling = false;
         // Async body: a stalled track is reloaded once, which needs await.
         this._stallTimer = setInterval(async () => {
+            if (handling) return;
             // Ignore stale timers from a previous track / engine / reload.
             // Must NOT clear here: `this._stallTimer` already points at the
             // NEW timer, and clearing it would silently disarm the watchdog
@@ -670,60 +762,74 @@ class PlayerController extends EventEmitter {
             // into "the track really is silent" — the difference between a
             // reload that fixes playback and one that interrupts a good song.
             let live = null;
-            try { live = await engine?.getLivePositionMs?.(); } catch { live = null; }
-            if (this._stopping || this.currentEngine !== engine || gen !== this._stallGen) return;
-            if (Number.isFinite(live) && live >= PlayerController.STALL_POSITION_MS) {
-                return this._clearStallWatchdog();
-            }
-
-            this._clearStallWatchdog();
-            const title = this.queue[this.currentIndex]?.track?.title || "Unknown";
-            const err = new Error(
-                `Audio tidak keluar untuk "${title}" (posisi tetap 0 selama `
-                + `${Math.round(PlayerController.STALL_TIMEOUT_MS / 1000)} detik) — `
-                + `node Lavalink menerima track tapi tidak mengirim frame audio`
-            );
-            this.lastError = err;
-            this.currentError = err;
-            this._logAudit("track_stalled", err.message);
-            this._emitState();
-            // Reload once before giving up on the track. A stalled player is
-            // usually a stale pause flag or a dropped stream on the node; a
-            // fresh updatePlayer with paused:false fixes both without losing
-            // the song the user actually asked for.
-            const curItem = this.queue[this.currentIndex];
-            const curTrack = curItem?.track;
-            if (this._stallRetries < 1) {
-                this._stallRetries++;
-                // A downloaded file that is stalling through Lavalink (local
-                // node stream) is still on disk: play it directly instead of
-                // retrying the broken stream. This is the last line of defense
-                // for "lagu offline tidak berbunyi".
-                if (this.currentEngineType === "lavalink" && this._hasLocalFile(curTrack)
-                    && typeof this.createLocalEngine === "function") {
-                    console.log(`[player] stall — fallback LocalEngine untuk "${title}"`);
-                    try {
-                        await this._activateEngine("local");
-                        await this.currentEngine.play(curTrack, { volume: this.effectiveVolume(), startMs: 0 });
-                        this.paused = false;
-                        this.currentError = null;
-                        this._startStallWatchdog();
-                        this._emitState();
-                        return;
-                    } catch (e2) {
-                        console.warn(`[player] fallback LocalEngine gagal: ${e2.message}`);
-                    }
-                }
-                console.log(`[player] stall — reload sekali untuk "${title}"`);
-                try {
-                    await this.playCurrent();
+            handling = true;
+            try {
+                try { live = await engine?.getLivePositionMs?.(); } catch { live = null; }
+                if (this._stopping || this.currentEngine !== engine || gen !== this._stallGen) return;
+                if (Number.isFinite(live) && live >= PlayerController.STALL_POSITION_MS) {
+                    this._clearStallWatchdog();
                     return;
-                } catch (e2) {
-                    console.warn(`[player] reload gagal: ${e2.message}`);
                 }
+
+                const curItem = this.queue[this.currentIndex];
+                // Stall handling is a track transition too: a skip/stop/pause
+                // that happened while we were waiting for the node must win.
+                await this._runTransition(async () => {
+                    if (this._stopping || this.paused) return;
+                    if (this.currentEngine !== engine || gen !== this._stallGen) return;
+                    if (this.currentIndex < 0 || this.queue[this.currentIndex] !== curItem) return;
+
+                    this._clearStallWatchdog();
+                    const title = curItem?.track?.title || "Unknown";
+                    const err = new Error(
+                        `Audio tidak keluar untuk "${title}" (posisi tetap 0 selama `
+                        + `${Math.round(PlayerController.STALL_TIMEOUT_MS / 1000)} detik) — `
+                        + `node Lavalink menerima track tapi tidak mengirim frame audio`
+                    );
+                    this.lastError = err;
+                    this.currentError = err;
+                    this._logAudit("track_stalled", err.message);
+                    this._emitState();
+                    // Reload once before giving up on the track. A stalled player is
+                    // usually a stale pause flag or a dropped stream on the node; a
+                    // fresh updatePlayer with paused:false fixes both without losing
+                    // the song the user actually asked for.
+                    const curTrack = curItem?.track;
+                    if (this._stallRetries < 1) {
+                        this._stallRetries++;
+                        // A downloaded file that is stalling through Lavalink (local
+                        // node stream) is still on disk: play it directly instead of
+                        // retrying the broken stream. This is the last line of defense
+                        // for "lagu offline tidak berbunyi".
+                        if (this.currentEngineType === "lavalink" && this._hasLocalFile(curTrack)
+                            && typeof this.createLocalEngine === "function") {
+                            console.log(`[player] stall — fallback LocalEngine untuk "${title}"`);
+                            try {
+                                await this._activateEngine("local");
+                                await this.currentEngine.play(curTrack, { volume: this.effectiveVolume(), startMs: 0 });
+                                this.paused = false;
+                                this.currentError = null;
+                                this._startStallWatchdog();
+                                this._emitState();
+                                return;
+                            } catch (e2) {
+                                console.warn(`[player] fallback LocalEngine gagal: ${e2.message}`);
+                            }
+                        }
+                        console.log(`[player] stall — reload sekali untuk "${title}"`);
+                        try {
+                            await this.playCurrent();
+                            return;
+                        } catch (e2) {
+                            console.warn(`[player] reload gagal: ${e2.message}`);
+                        }
+                    }
+                    this._stallRetries = 0;
+                    await this._skipForward(curItem);
+                });
+            } finally {
+                handling = false;
             }
-            this._stallRetries = 0;
-            this._skipForward(curItem).catch(() => {});
         }, 1000);
         // Never hold the process open for a timer.
         if (typeof this._stallTimer.unref === "function") this._stallTimer.unref();
@@ -736,7 +842,11 @@ class PlayerController extends EventEmitter {
         }
     }
 
-    async stop() {
+    stop() {
+        return this._runTransition(() => this._stopInternal());
+    }
+
+    async _stopInternal() {
         this._clearStallWatchdog();
         this._stopping = true;
         try {
@@ -763,7 +873,11 @@ class PlayerController extends EventEmitter {
      * `stop()` alone is not enough: it silences playback but leaves the voice
      * connection open.
      */
-    async disconnect() {
+    disconnect() {
+        return this._runTransition(() => this._disconnectInternal());
+    }
+
+    async _disconnectInternal() {
         this._clearStallWatchdog();
         const engine = this.currentEngine;
         this.currentEngine = null;
@@ -927,7 +1041,7 @@ class PlayerController extends EventEmitter {
 
         if (this.currentIndex === -1) {
             this.currentIndex = 0;
-            this.playCurrent().catch(() => {});
+            this._runTransition(() => this.playCurrent()).catch(() => {});
         }
         this._emitState();
         return { added: items.length, position: insertPos };

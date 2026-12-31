@@ -183,3 +183,42 @@ test("voice bridge: leaving the channel clears cached credentials", () => {
     assert.equal(bridge.getLatest(GUILD), null, "a real leave must invalidate the cached token");
     try { conn.destroy(); } catch {}
 });
+
+test("voice bridge: op-4 join sent while shard is reconnecting is queued, not dropped", () => {
+    // Regression: during a gateway shard reconnect, sendPayload() returned
+    // false. @discordjs/voice reads that as AdapterUnavailable, moves the
+    // connection to "disconnected" and never retries — so the join was lost.
+    const client = makeClient();
+    const bridge = client.__sbmVoiceBridge;
+    const sent = [];
+    const shard = {
+        status: 5, // Status.DISCONNECTED
+        send: (data) => { sent.push(data); return true; },
+    };
+    client.guilds.cache.set(GUILD, { id: GUILD, client, shard });
+
+    const conn = joinVoiceChannel({
+        guildId: GUILD,
+        channelId: CHANNEL,
+        adapterCreator: bridge.adapterCreator(GUILD),
+        selfDeaf: true,
+        selfMute: false,
+    });
+    conn.on("stateChange", () => {});
+    conn.on("error", () => {});
+
+    assert.notEqual(
+        conn.state.status,
+        VoiceConnectionStatus.Disconnected,
+        "must not fall into AdapterUnavailable while the shard is reconnecting"
+    );
+    assert.equal(sent.length, 0, "nothing can be sent while the shard is down");
+
+    // Shard comes back: the queued join must be flushed.
+    shard.status = 0; // Status.READY
+    client.emit("shardReady", 0);
+    assert.equal(sent.length, 1, "queued op-4 join must be sent once the shard is ready");
+    assert.equal(sent[0].op, 4);
+    assert.equal(sent[0].d.channel_id, CHANNEL);
+    try { conn.destroy(); } catch {}
+});

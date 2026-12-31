@@ -69,6 +69,25 @@ WEB_PORT=3434
 > ⚠️  Selfbots violate Discord's ToS. Use at your own risk on a personal
 > account only. Don't run unattended for long periods.
 
+### `NODE_MODULE_VERSION` mismatch (better-sqlite3)
+
+`better-sqlite3` is a native module, so its binary must match the Node.js
+version that runs the bot. If `npm start` fails with
+`was compiled against a different Node.js version using NODE_MODULE_VERSION X`,
+rebuild it with the **same** Node that `npm start` uses (check `node -v` and
+which `node` is first in `PATH`):
+
+```bash
+npm rebuild better-sqlite3
+# or fetch the prebuilt binary for the active Node:
+cd node_modules/better-sqlite3 && npx prebuild-install
+```
+
+This usually happens when `npm install` / `npm rebuild` was run with a
+different Node install (e.g. Node 22) than the one used to start the bot
+(Node 24). The bot now prints this exact hint and exits cleanly instead of an
+`uncaughtException` trace.
+
 ## Bundled binaries (ffmpeg + yt-dlp)
 
 The app shells out to two external programs: **ffmpeg** (decode local audio
