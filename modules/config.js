@@ -30,15 +30,23 @@ function loadNodes() {
 }
 
 function saveNodes(list) {
+    const seen = new Set();
     const clean = (Array.isArray(list) ? list : [])
         .filter((n) => n && String(n.host || "").trim())
-        .map((n, i) => ({
-            name: String(n.name || (i === 0 ? "main" : `cadangan-${i}`)),
-            host: String(n.host).trim(),
-            port: Number(n.port) || 443,
-            password: String(n.password || ""),
-            secure: n.secure !== false,
-        }));
+        .map((n, i) => {
+            const base = String(n.name || (i === 0 ? "main" : `cadangan-${i}`));
+            let name = base;
+            let k = 2;
+            while (seen.has(name)) name = `${base}-${k++}`;
+            seen.add(name);
+            return {
+                name,
+                host: String(n.host).trim(),
+                port: Number(n.port) || 443,
+                password: String(n.password || ""),
+                secure: n.secure !== false,
+            };
+        });
     db.setSetting("lavalink_nodes", JSON.stringify(clean));
     return clean;
 }
@@ -46,12 +54,28 @@ function saveNodes(list) {
 // Node utama tetap dibaca dari key lama (lavalink_host/port/password/secure)
 // supaya kode yang sudah ada tidak berubah; daftar lengkap = utama + cadangan.
 function allNodes(rt) {
+    const saved = loadNodes();
     const list = [];
     if (rt?.lavaHost) {
-        list.push({ name: "main", host: rt.lavaHost, port: rt.lavaPort, password: rt.lavaPass, secure: rt.lavaSecure });
+        // Keep the name the operator gave this node in Settings instead of
+        // forcing "main": forcing it made a saved list [x, main] come back as
+        // two nodes both called "main".
+        const match = saved.find((n) => n.host === rt.lavaHost && n.port === rt.lavaPort);
+        list.push({
+            name: match?.name || "main",
+            host: rt.lavaHost, port: rt.lavaPort, password: rt.lavaPass, secure: rt.lavaSecure,
+        });
     }
-    for (const n of loadNodes()) {
+    for (const n of saved) {
         if (!list.some((x) => x.host === n.host && x.port === n.port)) list.push(n);
+    }
+    const seen = new Set();
+    for (const n of list) {
+        let name = n.name;
+        let k = 2;
+        while (seen.has(name)) name = `${n.name}-${k++}`;
+        seen.add(name);
+        n.name = name;
     }
     return list;
 }
