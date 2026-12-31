@@ -30,8 +30,22 @@ const emitter = new EventEmitter();
 emitter.setMaxListeners(20);
 
 function patch(partial) {
+    if (partial && "playbackError" in partial) {
+        partial = { ...partial, playbackError: briefError(partial.playbackError) };
+    }
     Object.assign(State, partial);
     emitter.emit("change", State);
+}
+
+// A Lavalink node reports a failed load as a multi-line Java stacktrace (~1.5 KB).
+// The dashboard shows this string verbatim, so keep one line, ≤200 chars.
+function briefError(value) {
+    if (value == null) return null;
+    const raw = String(value);
+    const first = raw.split(/\r?\n/).map((l) => l.trim())
+        .find((l) => l && !/^at\s|^\tat\s|^\s*\.\.\.\s*\d+\s+common/.test(l)) || "";
+    const line = first.replace(/\s+at\s+[a-z][\w.$]+\(.*$/, "").trim();
+    return line.length > 200 ? `${line.slice(0, 197)}…` : line || "Pemutaran gagal";
 }
 
 // The 500 ms position ticker: only update if changed since last tick.

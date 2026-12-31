@@ -38,3 +38,18 @@ test("snapshot: tolerates a non-array queue without throwing", () => {
 test("emitter: listener limit is finite so leaks surface as a warning", () => {
     assert.ok(stateMod.emitter.getMaxListeners() > 0);
 });
+
+test("patch: a Lavalink stacktrace in playbackError is trimmed to one short line", () => {
+    const raw = "(yts.version: 1.18.2) All clients failed to load the item.\n\n"
+        + "Client [ANDROID_VR] failed: This video requires login.\n"
+        + "\tat dev.lavalink.youtube.clients.skeleton.Client.getPlayabilityStatus(Client.java:94)";
+    stateMod.patch({ playbackError: raw });
+    assert.equal(stateMod.State.playbackError, "(yts.version: 1.18.2) All clients failed to load the item.");
+    assert.ok(stateMod.State.playbackError.length <= 200);
+
+    stateMod.patch({ playbackError: "x".repeat(400) });
+    assert.equal(stateMod.State.playbackError.length, 198);
+
+    stateMod.patch({ playbackError: null });
+    assert.equal(stateMod.State.playbackError, null);
+});
