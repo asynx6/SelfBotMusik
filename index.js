@@ -208,6 +208,20 @@ poruMod.wirePoruEvents(poru, stateMod.patch, {
     onNodeDown: (node, code) => scheduleLavalinkReconnect(code),
 });
 
+// Voice handshake trace (always on — cheap, two packets per join): proves
+// whether Discord actually issued VOICE_SERVER_UPDATE for our joins.
+client.on("raw", (packet) => {
+    if (packet?.t !== "VOICE_STATE_UPDATE" && packet?.t !== "VOICE_SERVER_UPDATE") return;
+    const d = packet.d || {};
+    if (d.guild_id !== runtimeMod.Runtime.guildId) return;
+    console.log(`[voice-raw] ${packet.t}`, JSON.stringify({
+        channel: d.channel_id,
+        session: d.session_id ? String(d.session_id).slice(0, 8) : undefined,
+        endpoint: d.endpoint,
+        token: d.token ? "yes" : "no",
+    }));
+});
+
 let poruInitPromise = null;
 let poruInitKey = null;   // config the in-flight/last init was started for
 let poruDirty = false;
@@ -1020,6 +1034,7 @@ const ctx = {
     get intentionalDisconnect() { return intentionalDisconnect; },
     syncStateFromPlayer,
     getPlayer: () => { try { return poru.players.get(RuntimeSnapshot().guildId) || null; } catch { return null; } },
+    voiceLatest: () => { try { return voiceBridge.getLatest(RuntimeSnapshot().guildId); } catch { return null; } },
     // Playback is owned exclusively by PlayerController. Legacy
     // playerMod.enqueue/skipTrack/etc. are intentionally NOT exposed here:
     // two queue owners (ours + Poru's) drifted apart.

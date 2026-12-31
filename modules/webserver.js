@@ -1018,6 +1018,48 @@ function buildServer(ctx) {
         } catch (e) { res.status(400).json({ error: e.message }); }
     });
 
+    // Debug: what voice credentials does the Lavalink player actually hold?
+    app.get("/api/debug/player", async (req, res) => {
+        try {
+            const p = ctx.getPlayer?.();
+            const latest = ctx.voiceLatest ? ctx.voiceLatest() : null;
+            if (!p) return res.json({ player: null, latest });
+            const v = p.connection?.voice || {};
+            let nodeView = null;
+            try {
+                const all = await p.node.rest.getAllPlayers();
+                const entry = Array.isArray(all) ? all.find((x) => x.guildId === p.guildId) : all?.[p.guildId];
+                if (entry) nodeView = { state: entry.state, paused: entry.paused, voice: entry.voice ? { sessionId: String(entry.voice.sessionId || "").slice(0, 8), channelId: entry.voice.channelId, endpointHasPath: /\d{10,}/.test(entry.voice.endpoint || ""), endpoint: String(entry.voice.endpoint || "").slice(0, 60) } : null };
+            } catch (e) { nodeView = { error: e.message }; }
+            res.json({
+                latest: latest ? { endpoint: latest.server?.endpoint, hasToken: !!latest.server?.token } : null,
+                nodeView,
+                fullVoice: process.env.SBM_QA_DEBUG === "1"
+                    ? {
+                        sessionId: v.sessionId,
+                        token: v.token,
+                        endpoint: v.endpoint,
+                        nodeSessionId: p.node?.sessionId || p.node?.session?.sessionId || null,
+                    }
+                    : undefined,
+                guildId: p.guildId,
+                voiceChannel: p.voiceChannel,
+                node: p.node?.name,
+                state: p.state,
+                paused: p.paused,
+                playing: p.currentTrack?.info?.title || null,
+                position: p.position,
+                voice: {
+                    sessionId: v.sessionId ? String(v.sessionId).slice(0, 8) : null,
+                    hasToken: !!v.token,
+                    endpoint: v.endpoint || null,
+                    channelId: v.channelId || null,
+                },
+                connectionSessionId: p.connection?.sessionId || null,
+            });
+        } catch (e) { res.status(400).json({ error: e.message }); }
+    });
+
     // Probe semua node (utama + cadangan) supaya UI bisa menampilkan
     // terhubung/terputus per node, bukan cuma node yang sedang aktif.
     app.get("/api/lavalink-nodes/status", async (_req, res) => {
