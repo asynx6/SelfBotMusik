@@ -52,15 +52,16 @@ function wirePoruEvents(poru, patch, opts = {}) {
         const live = poru.nodes?.get("main")
             || [...(poru.nodes?.values?.() || [])][0]
             || null;
-        console.log(`✅ Node [main] ready — session ${String(packet.sessionId || "").slice(0, 8)}…`);
+        const opt = live?.options || {};
+        const label = opt.host ? `${opt.host}:${opt.port}` : "";
+        console.log(`✅ Node [${live?.name || "main"}] ready ${label} — session ${String(packet.sessionId || "").slice(0, 8)}…`);
         // A node built by a manual reconnect is a NEW object with a NEW
         // sessionId. Existing Poru players still point at the dead node and
         // would PATCH an expired session (404 → silence). Rebind them.
         try {
             poru.players?.forEach((p) => { if (p.node && live && p.node !== live) p.node = live; });
         } catch {}
-        const opt = live?.options || {};
-        const label = opt.host ? `${opt.host}:${opt.port}` : "";
+
         try {
             patch({ connected: true, lastError: null, ...(label ? { activeNode: label } : {}) });
         } catch (e) {
@@ -147,7 +148,10 @@ function nodeCandidates(rt) {
     const list = [{ name: "main", host: rt.lavaHost, port: rt.lavaPort, password: rt.lavaPass, secure: rt.lavaSecure }];
     let saved = [];
     try { saved = require("./config").loadNodes(); } catch { /* config not wired */ }
-    for (const f of [...saved, ...FALLBACK_NODES]) {
+    // The hardcoded public nodes are opt-in: failing over to a node the
+    // operator never listed silently moved the dashboard onto lavalink.naig.me.
+    const extra = process.env.SBM_ALLOW_FALLBACK_NODES === "1" ? FALLBACK_NODES : [];
+    for (const f of [...saved, ...extra]) {
         if (!list.some((n) => n.host === f.host && n.port === f.port)) list.push(f);
     }
     return list;
