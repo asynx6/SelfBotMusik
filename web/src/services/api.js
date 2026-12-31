@@ -97,6 +97,7 @@ export const api = {
   saveSettings: (settings) => apiFetch("/api/settings", { method: "POST", body: JSON.stringify(settings) }),
   getLavalinkNodes: () => apiFetch("/api/lavalink-nodes"),
   saveLavalinkNodes: (nodes) => apiFetch("/api/lavalink-nodes", { method: "PUT", body: JSON.stringify({ nodes }) }),
+  getLavalinkNodeStatus: () => apiFetch("/api/lavalink-nodes/status"),
   saveBotToken: (token) => apiFetch("/api/bot-token", { method: "POST", body: JSON.stringify({ token }) }),
   clearBotToken: () => apiFetch("/api/bot-token", { method: "DELETE" }),
   saveFingerprint: (fingerprint) => apiFetch("/api/fingerprint", { method: "POST", body: JSON.stringify(fingerprint) }),

@@ -1018,6 +1018,28 @@ function buildServer(ctx) {
         } catch (e) { res.status(400).json({ error: e.message }); }
     });
 
+    // Probe semua node (utama + cadangan) supaya UI bisa menampilkan
+    // terhubung/terputus per node, bukan cuma node yang sedang aktif.
+    app.get("/api/lavalink-nodes/status", async (_req, res) => {
+        try {
+            const nodes = cfg.allNodes(ctx.RuntimeSnapshot());
+            const out = await Promise.all(nodes.map(async (n) => {
+                const base = `${n.secure !== false ? "https" : "http"}://${n.host}:${n.port || 443}`;
+                const t0 = Date.now();
+                try {
+                    const r = await fetch(`${base}/v4/info`, {
+                        headers: { Authorization: n.password || "" },
+                        signal: AbortSignal.timeout(4000),
+                    });
+                    return { host: n.host, port: n.port || 443, ok: r.ok, ms: Date.now() - t0 };
+                } catch {
+                    return { host: n.host, port: n.port || 443, ok: false, ms: Date.now() - t0 };
+                }
+            }));
+            res.json({ status: out });
+        } catch (e) { res.status(400).json({ error: e.message }); }
+    });
+
     // --- Daftar node Lavalink (utama + cadangan), bisa diedit dari UI ---
     // Node pertama di daftar = utama. Menyimpan daftar tidak mengubah koneksi
     // yang sedang jalan kecuali host utama berubah (itu lewat /api/settings).

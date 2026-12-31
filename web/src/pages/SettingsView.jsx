@@ -47,6 +47,7 @@ export default function SettingsView({ onNotification }) {
   // adalah fallback koneksi + fallback search, semuanya bisa diubah di sini.
   const [lavaNodes, setLavaNodes] = useState([]);
   const [savingNodes, setSavingNodes] = useState(false);
+  const [nodeStatus, setNodeStatus] = useState({});
   const [currentPw, setCurrentPw] = useState("");
   const [newPw, setNewPw] = useState("");
   const [confirmPw, setConfirmPw] = useState("");
@@ -65,6 +66,17 @@ export default function SettingsView({ onNotification }) {
         if (Array.isArray(data.lavaNodes)) setLavaNodes(data.lavaNodes.slice(1));
       })
       .catch((e) => onNotification?.("error", e.message));
+    // Status connect/disconnect per node — refresh tiap 20 detik.
+    const probe = () => api.getLavalinkNodeStatus()
+      .then((d) => {
+        const m = {};
+        for (const s of d.status || []) m[`${s.host}:${s.port}`] = s;
+        setNodeStatus(m);
+      })
+      .catch(() => {});
+    probe();
+    const t = setInterval(probe, 20000);
+    return () => clearInterval(t);
   }, []);
 
   const handleAddNode = () => {
@@ -566,49 +578,73 @@ export default function SettingsView({ onNotification }) {
               Dicoba berurutan kalau node utama gagal tersambung, dan dipakai untuk pencarian
               kalau node utama membalas kosong. Semua bisa diubah kapan saja.
             </p>
-            {lavaNodes.map((n, i) => (
-              <div key={i} style={{
-                display: "grid", gridTemplateColumns: "1fr 80px 1fr 90px 32px",
-                gap: 8, marginBottom: 8, alignItems: "center",
-              }}>
-                <input
-                  type="text"
-                  value={n.name || ""}
-                  onChange={(e) => handleNodeChange(i, { name: e.target.value })}
-                  placeholder="nama"
-                  aria-label={`Nama node cadangan ${i + 1}`}
-                />
-                <input
-                  type="number"
-                  value={n.port || 443}
-                  onChange={(e) => handleNodeChange(i, { port: Number(e.target.value) })}
-                  aria-label="Port"
-                />
-                <input
-                  type="text"
-                  value={n.host || ""}
-                  onChange={(e) => handleNodeChange(i, { host: e.target.value })}
-                  placeholder="host"
-                  aria-label="Host"
-                />
-                <input
-                  type="password"
-                  value={n.password || ""}
-                  onChange={(e) => handleNodeChange(i, { password: e.target.value })}
-                  placeholder={n.hasPassword ? "•••• (tersimpan)" : "password"}
-                  aria-label="Password"
-                />
-                <button
-                  type="button"
-                  onClick={() => handleRemoveNode(i)}
-                  title="Hapus node"
-                  aria-label={`Hapus node cadangan ${i + 1}`}
-                  style={{ color: "var(--fg-muted)", padding: 6 }}
-                >
-                  <Trash2 size={15} />
-                </button>
-              </div>
-            ))}
+            {lavaNodes.map((n, i) => {
+              const nodeLabel = `${n.host}:${n.port || 443}`;
+              const st = nodeStatus[nodeLabel];
+              const isConn = !!st?.ok;
+              return (
+                <div key={i} className="lava-node-row">
+                  <input
+                    type="text"
+                    value={n.name || ""}
+                    onChange={(e) => handleNodeChange(i, { name: e.target.value })}
+                    placeholder="nama"
+                    aria-label={`Nama node cadangan ${i + 1}`}
+                  />
+                  <input
+                    type="text"
+                    className="lava-node-host"
+                    value={n.host || ""}
+                    onChange={(e) => handleNodeChange(i, { host: e.target.value })}
+                    placeholder="host"
+                    aria-label="Host"
+                  />
+                  <input
+                    type="password"
+                    className="lava-node-pass"
+                    value={n.password || ""}
+                    onChange={(e) => handleNodeChange(i, { password: e.target.value })}
+                    placeholder={n.hasPassword ? "•••• (tersimpan)" : "password"}
+                    aria-label="Password"
+                  />
+                  <input
+                    type="number"
+                    className="lava-node-port"
+                    value={n.port || 443}
+                    onChange={(e) => handleNodeChange(i, { port: Number(e.target.value) })}
+                    aria-label="Port"
+                    title="Port"
+                  />
+                  <label className="lava-node-secure">
+                    <input
+                      type="checkbox"
+                      checked={n.secure !== false}
+                      onChange={(e) => handleNodeChange(i, { secure: e.target.checked })}
+                      style={{ width: 15, height: 15, accentColor: "var(--accent)" }}
+                    />
+                    Secure
+                  </label>
+                  <button
+                    type="button"
+                    className="lava-node-del"
+                    onClick={() => handleRemoveNode(i)}
+                    title="Hapus node"
+                    aria-label={`Hapus node cadangan ${i + 1}`}
+                    style={{
+                      display: "inline-flex", alignItems: "center", gap: 5,
+                      color: "var(--error)", border: "1px solid rgba(255,59,48,0.35)",
+                      borderRadius: "var(--radius-sm)", padding: "6px 10px", fontSize: 12,
+                    }}
+                  >
+                    <Trash2 size={14} /> Hapus
+                  </button>
+                  <span className="lava-node-connected" style={{ color: isConn ? "#2ecc71" : "var(--fg-muted)" }}>
+                    <span className="lava-node-dot" style={{ background: isConn ? "#2ecc71" : "var(--fg-muted)" }} />
+                    {isConn ? `Terhubung${st.ms ? ` · ${st.ms}ms` : ""}` : "Terputus"}
+                  </span>
+                </div>
+              );
+            })}
             <div style={{ display: "flex", gap: 10, marginTop: 4 }}>
               <button
                 type="button"
