@@ -1103,7 +1103,8 @@ function buildServer(ctx) {
     app.put("/api/lavalink-nodes", async (req, res) => {
         try {
             const body = req.body || {};
-            let list = Array.isArray(body.nodes) ? body.nodes : null;
+            // Terima body array mentah atau {nodes:[...]} — QA memanggil keduanya.
+            let list = Array.isArray(body) ? body : (Array.isArray(body.nodes) ? body.nodes : null);
             if (!list) return res.status(400).json({ error: "nodes harus berupa array" });
             // Password yang tidak dikirim (undefined/"") = pakai yang tersimpan
             // untuk host yang sama, supaya UI tidak perlu menampilkan secret.
