@@ -77,7 +77,15 @@ const SEARCH_FALLBACK_NODES = [
 
 async function _searchViaFallbackRest(bareQuery, source = "ytsearch") {
     const identifier = `${source}:${bareQuery}`;
-    for (const node of SEARCH_FALLBACK_NODES) {
+    // Node cadangan dari UI (settings.lavalink_nodes) lebih dulu, lalu daftar
+    // default hardcoded. Semua diambil dari DB supaya "semua node bisa diatur
+    // di UI" berlaku juga untuk failover search.
+    let nodes = SEARCH_FALLBACK_NODES;
+    try {
+        const saved = require("./config").loadNodes();
+        if (saved.length) nodes = [...saved, ...SEARCH_FALLBACK_NODES];
+    } catch { /* config not wired */ }
+    for (const node of nodes) {
         try {
             const base = `${node.secure ? "https" : "http"}://${node.host}:${node.port}`;
             const ctrl = AbortSignal.timeout(12000);

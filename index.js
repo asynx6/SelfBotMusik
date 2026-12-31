@@ -667,7 +667,14 @@ async function joinVC(guildId, channelId, { lavalinkUp } = {}) {
             // only — no VOICE_SERVER_UPDATE — so Poru's setServersUpdate never
             // runs and Lavalink accepts tracks while sending zero audio
             // (position 0). Push the cached credentials to the node ourselves.
-            const cachedVoice = voiceBridge.getLatest(guildId);
+            // Fresh player (created=true) just asked Discord for a NEW voice
+            // session. Pushing the cached credentials here would race that
+            // handshake and hand Lavalink an already-invalid token — it then
+            // accepts tracks and sends zero frames (position 0, "stall" on the
+            // first song after a node change). Only reused players need the
+            // cached push, because for them Discord sends VOICE_STATE_UPDATE
+            // without a matching VOICE_SERVER_UPDATE.
+            const cachedVoice = created ? null : voiceBridge.getLatest(guildId);
             if (cachedVoice?.state?.session_id && player?.connection
                 && player.node?.rest?.updatePlayer) {
                 const voice = {

@@ -1018,6 +1018,60 @@ function buildServer(ctx) {
         } catch (e) { res.status(400).json({ error: e.message }); }
     });
 
+    // --- Daftar node Lavalink (utama + cadangan), bisa diedit dari UI ---
+    // Node pertama di daftar = utama. Menyimpan daftar tidak mengubah koneksi
+    // yang sedang jalan kecuali host utama berubah (itu lewat /api/settings).
+    app.get("/api/lavalink-nodes", (_req, res) => {
+        try {
+            // Password tidak pernah dikirim balik ke browser — hanya presence.
+            const nodes = cfg.allNodes(ctx.RuntimeSnapshot()).map((n) => ({
+                name: n.name, host: n.host, port: n.port,
+                secure: n.secure !== false, hasPassword: !!n.password,
+            }));
+            res.json({ nodes });
+        } catch (e) { res.status(400).json({ error: e.message }); }
+    });
+
+    app.put("/api/lavalink-nodes", async (req, res) => {
+        try {
+            const body = req.body || {};
+            let list = Array.isArray(body.nodes) ? body.nodes : null;
+            if (!list) return res.status(400).json({ error: "nodes harus berupa array" });
+            // Password yang tidak dikirim (undefined/"") = pakai yang tersimpan
+            // untuk host yang sama, supaya UI tidak perlu menampilkan secret.
+            const prev = cfg.loadNodes();
+            const prevMain = ctx.RuntimeSnapshot();
+            list = list.map((n, i) => {
+                const isFirst = i === 0;
+                const old = prev.find((p) => p.host === String(n.host || "").trim())
+                    || (isFirst && prevMain.lavaHost ? { password: prevMain.lavaPass } : null);
+                return {
+                    name: String(n.name || (isFirst ? "main" : `cadangan-${i}`)),
+                    host: String(n.host || "").trim(),
+                    port: Number(n.port) || 443,
+                    password: (n.password === undefined || n.password === "" ) && old ? old.password : String(n.password || ""),
+                    secure: n.secure !== false,
+                };
+            }).filter((n) => n.host);
+            // Node pertama = utama → tulis ke key utama juga supaya jalur
+            // playback/failover yang lama ikut membaca node yang dipilih UI.
+            if (list[0]) {
+                cfg.saveNodes(list);
+                cfg.saveRuntime({
+                    lavaHost: list[0].host, lavaPort: list[0].port,
+                    lavaPass: list[0].password, lavaSecure: list[0].secure,
+                });
+                await ctx.applyRuntimeConfig({
+                    lavaHost: list[0].host, lavaPort: list[0].port,
+                    lavaPass: list[0].password, lavaSecure: list[0].secure,
+                });
+            } else {
+                cfg.saveNodes([]);
+            }
+            res.json({ ok: true, nodes: cfg.allNodes(ctx.RuntimeSnapshot()).map((n) => ({ name: n.name, host: n.host, port: n.port, secure: n.secure !== false, hasPassword: !!n.password })) });
+        } catch (e) { res.status(400).json({ error: e.message }); }
+    });
+
     app.post("/api/settings", async (req, res) => {
         try {
             const body = req.body || {};

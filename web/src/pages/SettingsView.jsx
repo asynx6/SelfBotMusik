@@ -11,6 +11,7 @@ import {
   SlidersHorizontal,
   Shield,
   Fingerprint,
+  Trash2,
 } from "lucide-react";
 import { api } from "../services/api";
 import { usePlayer } from "../context/PlayerContext";
@@ -42,6 +43,10 @@ export default function SettingsView({ onNotification }) {
   const [savingPrefs, setSavingPrefs] = useState(false);
   const [savingFitur, setSavingFitur] = useState(false);
   const [savingLavalink, setSavingLavalink] = useState(false);
+  // Node cadangan (edit dari UI). Node utama tetap di form di atas; daftar ini
+  // adalah fallback koneksi + fallback search, semuanya bisa diubah di sini.
+  const [lavaNodes, setLavaNodes] = useState([]);
+  const [savingNodes, setSavingNodes] = useState(false);
   const [currentPw, setCurrentPw] = useState("");
   const [newPw, setNewPw] = useState("");
   const [confirmPw, setConfirmPw] = useState("");
@@ -57,9 +62,45 @@ export default function SettingsView({ onNotification }) {
       .then((data) => {
         setConfig((prev) => ({ ...prev, ...data }));
         if (data.fingerprint) setFingerprint(data.fingerprint);
+        if (Array.isArray(data.lavaNodes)) setLavaNodes(data.lavaNodes.slice(1));
       })
       .catch((e) => onNotification?.("error", e.message));
   }, []);
+
+  const handleAddNode = () => {
+    setLavaNodes((prev) => [...prev, { name: `cadangan-${prev.length + 2}`, host: "", port: 443, secure: true, hasPassword: false, password: "" }]);
+  };
+
+  const handleNodeChange = (i, patch) => {
+    setLavaNodes((prev) => prev.map((n, idx) => (idx === i ? { ...n, ...patch } : n)));
+  };
+
+  const handleRemoveNode = (i) => {
+    setLavaNodes((prev) => prev.filter((_, idx) => idx !== i));
+  };
+
+  const handleSaveNodes = async (e) => {
+    e?.preventDefault();
+    setSavingNodes(true);
+    try {
+      // Node utama (dari form di atas) + node cadangan dari daftar ini, urut:
+      // utama dulu supaya server memakainya sebagai node[0].
+      const payload = [
+        { name: "main", host: config.lavaHost, port: config.lavaPort, password: config.lavaPass || undefined, secure: config.lavaSecure },
+        ...lavaNodes.filter((n) => n.host).map((n) => ({
+          name: n.name, host: n.host, port: n.port,
+          password: n.password || undefined, secure: n.secure,
+        })),
+      ];
+      const res = await api.saveLavalinkNodes(payload);
+      setLavaNodes((res.nodes || []).slice(1).map((n) => ({ ...n, password: "" })));
+      onNotification?.("success", "Daftar node Lavalink disimpan");
+    } catch (err) {
+      onNotification?.("error", err.message);
+    } finally {
+      setSavingNodes(false);
+    }
+  };
 
   const handleSaveFingerprint = async (e) => {
     e?.preventDefault();
@@ -515,6 +556,76 @@ export default function SettingsView({ onNotification }) {
               Hanya tombol ini yang mengganti node. Perubahan nyata menghentikan lagu saat ini;
               menyimpan tanpa perubahan tidak mengganggu pemutaran.
             </p>
+          </div>
+
+          {/* Daftar node cadangan — dipakai untuk failover koneksi dan
+              failover pencarian saat node utama lambat/macet. */}
+          <div style={{ marginTop: 26, paddingTop: 18, borderTop: "1px solid var(--border)" }}>
+            <h3 style={{ fontSize: 14, fontWeight: 700, marginBottom: 6 }}>Node Cadangan</h3>
+            <p style={{ color: "var(--fg-muted)", fontSize: 11.5, marginBottom: 12 }}>
+              Dicoba berurutan kalau node utama gagal tersambung, dan dipakai untuk pencarian
+              kalau node utama membalas kosong. Semua bisa diubah kapan saja.
+            </p>
+            {lavaNodes.map((n, i) => (
+              <div key={i} style={{
+                display: "grid", gridTemplateColumns: "1fr 80px 1fr 90px 32px",
+                gap: 8, marginBottom: 8, alignItems: "center",
+              }}>
+                <input
+                  type="text"
+                  value={n.name || ""}
+                  onChange={(e) => handleNodeChange(i, { name: e.target.value })}
+                  placeholder="nama"
+                  aria-label={`Nama node cadangan ${i + 1}`}
+                />
+                <input
+                  type="number"
+                  value={n.port || 443}
+                  onChange={(e) => handleNodeChange(i, { port: Number(e.target.value) })}
+                  aria-label="Port"
+                />
+                <input
+                  type="text"
+                  value={n.host || ""}
+                  onChange={(e) => handleNodeChange(i, { host: e.target.value })}
+                  placeholder="host"
+                  aria-label="Host"
+                />
+                <input
+                  type="password"
+                  value={n.password || ""}
+                  onChange={(e) => handleNodeChange(i, { password: e.target.value })}
+                  placeholder={n.hasPassword ? "•••• (tersimpan)" : "password"}
+                  aria-label="Password"
+                />
+                <button
+                  type="button"
+                  onClick={() => handleRemoveNode(i)}
+                  title="Hapus node"
+                  aria-label={`Hapus node cadangan ${i + 1}`}
+                  style={{ color: "var(--fg-muted)", padding: 6 }}
+                >
+                  <Trash2 size={15} />
+                </button>
+              </div>
+            ))}
+            <div style={{ display: "flex", gap: 10, marginTop: 4 }}>
+              <button
+                type="button"
+                onClick={handleAddNode}
+                style={{ ...primaryBtn, background: "var(--bg-secondary)", color: "var(--accent)", border: "1px solid var(--accent)", padding: "8px 14px", fontSize: 12.5 }}
+              >
+                + Tambah Node
+              </button>
+              <button
+                type="button"
+                onClick={handleSaveNodes}
+                disabled={savingNodes}
+                style={{ ...primaryBtn, padding: "8px 14px", fontSize: 12.5, opacity: savingNodes ? 0.6 : 1 }}
+              >
+                <Save size={14} /> {savingNodes ? "Menyimpan…" : "Simpan Daftar Node"}
+              </button>
+            </div>
           </div>
         </form>
       )}

@@ -7,6 +7,55 @@ const fingerprint = require("./fingerprint");
 const LAVALINK_KEYS = ["lavalink_host", "lavalink_port", "lavalink_password", "lavalink_secure"];
 const TARGET_KEYS = ["guild_id", "channel_id"];
 
+// Daftar node Lavalink (utama + cadangan), tersimpan sebagai JSON di
+// settings.lavalink_nodes: [{ name, host, port, password, secure }, ...].
+// Node pertama = utama (dipakai untuk playback); sisanya cadangan untuk
+// failover koneksi dan failover search. Bisa diubah dari UI Pengaturan.
+function loadNodes() {
+    const raw = db.getSetting("lavalink_nodes");
+    if (!raw) return [];
+    try {
+        const list = JSON.parse(raw);
+        if (!Array.isArray(list)) return [];
+        return list
+            .filter((n) => n && n.host)
+            .map((n, i) => ({
+                name: String(n.name || (i === 0 ? "main" : `cadangan-${i}`)),
+                host: String(n.host).trim(),
+                port: Number(n.port) || 443,
+                password: String(n.password || ""),
+                secure: n.secure !== false,
+            }));
+    } catch { return []; }
+}
+
+function saveNodes(list) {
+    const clean = (Array.isArray(list) ? list : [])
+        .filter((n) => n && String(n.host || "").trim())
+        .map((n, i) => ({
+            name: String(n.name || (i === 0 ? "main" : `cadangan-${i}`)),
+            host: String(n.host).trim(),
+            port: Number(n.port) || 443,
+            password: String(n.password || ""),
+            secure: n.secure !== false,
+        }));
+    db.setSetting("lavalink_nodes", JSON.stringify(clean));
+    return clean;
+}
+
+// Node utama tetap dibaca dari key lama (lavalink_host/port/password/secure)
+// supaya kode yang sudah ada tidak berubah; daftar lengkap = utama + cadangan.
+function allNodes(rt) {
+    const list = [];
+    if (rt?.lavaHost) {
+        list.push({ name: "main", host: rt.lavaHost, port: rt.lavaPort, password: rt.lavaPass, secure: rt.lavaSecure });
+    }
+    for (const n of loadNodes()) {
+        if (!list.some((x) => x.host === n.host && x.port === n.port)) list.push(n);
+    }
+    return list;
+}
+
 function loadRuntime() {
     const all = db.getAllSettings();
     return {
@@ -69,6 +118,18 @@ function publicConfig(rt) {
         lavaPass: "", // explicitly blank
         hasLavaPass: !!rt.lavaPass,
         lavaSecure: rt.lavaSecure,
+        // Semua node Lavalink yang dikenal (utama + cadangan) — password tidak
+        // pernah dikirim balik, hanya hasPassword. Frontend menampilkan daftar
+        // ini di Pengaturan supaya tiap node bisa diedit/ditambah/dihapus.
+        lavaNodes: (() => {
+            try {
+                const list = allNodes(rt);
+                return list.map((n) => ({
+                    name: n.name, host: n.host, port: n.port,
+                    secure: n.secure !== false, hasPassword: !!n.password,
+                }));
+            } catch { return []; }
+        })(),
         chatRequestsEnabled: Boolean(rt.chatRequestsEnabled),
         loudnessLeveling: rt.loudnessLeveling !== false,
         // Token Discord tidak pernah dikirim balik ke browser — hanya status.
@@ -93,4 +154,7 @@ module.exports = {
     maskConfigString,
     getDiscordToken,
     tokenSource,
+    loadNodes,
+    saveNodes,
+    allNodes,
 };

@@ -139,10 +139,15 @@ function waitForReady(poru, nodeName = "main", timeoutMs = 9000) {
     });
 }
 
-// Ordered candidate list: the user's configured node first, then fallbacks.
+// Ordered candidate list: the user's configured node first, then the saved
+// fallback list (Settings → Lavalink nodes, editable from the UI). The
+// hardcoded FALLBACK_NODES stays as a last-resort default when the user has
+// not configured any.
 function nodeCandidates(rt) {
     const list = [{ name: "main", host: rt.lavaHost, port: rt.lavaPort, password: rt.lavaPass, secure: rt.lavaSecure }];
-    for (const f of FALLBACK_NODES) {
+    let saved = [];
+    try { saved = require("./config").loadNodes(); } catch { /* config not wired */ }
+    for (const f of [...saved, ...FALLBACK_NODES]) {
         if (!list.some((n) => n.host === f.host && n.port === f.port)) list.push(f);
     }
     return list;
