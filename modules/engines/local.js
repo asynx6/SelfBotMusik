@@ -163,12 +163,18 @@ class LocalEngine extends BaseEngine {
     }
 
     _cleanupFfmpeg() {
-        if (this.ffmpegProcess) {
-            try {
-                this.ffmpegProcess.kill();
-            } catch {}
-            this.ffmpegProcess = null;
-        }
+        const proc = this.ffmpegProcess;
+        this.ffmpegProcess = null;
+        if (!proc) return;
+        try { proc.kill(); } catch {}
+        // ffmpeg blocked writing into a closed pipe ignores SIGTERM; SIGKILL
+        // after a short grace period so orphans never pile up.
+        const pid = proc.pid;
+        if (!pid) return;
+        const t = setTimeout(() => {
+            try { process.kill(pid, 0); process.kill(pid, "SIGKILL"); } catch {}
+        }, 1000);
+        t.unref?.();
     }
 
     async play(trackRow, { volume, startMs } = {}) {
@@ -191,14 +197,14 @@ class LocalEngine extends BaseEngine {
         this._cleanupFfmpeg();
         this._stopping = false;
 
-        const ffmpegArgs = [];
+        const ffmpegArgs = ["-hide_banner", "-loglevel", "error"];
         if (startMs && startMs > 0) {
             ffmpegArgs.push("-ss", String(startMs / 1000));
         }
         ffmpegArgs.push("-i", fullPath, "-f", "s16le", "-ar", "48000", "-ac", "2", "pipe:1");
 
         const ffmpeg = this._spawn(this.ffmpegPath, ffmpegArgs, {
-            stdio: ["ignore", "pipe", "inherit"]
+            stdio: ["ignore", "pipe", "ignore"]
         });
         this.ffmpegProcess = ffmpeg;
 

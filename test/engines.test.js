@@ -293,19 +293,21 @@ test("LocalEngine: play validates file exists and spawns ffmpeg with correct arg
 
     assert.equal(spawnArgs.cmd, "custom-ffmpeg");
     assert.deepEqual(spawnArgs.args, [
+        "-hide_banner", "-loglevel", "error",
         "-i", fullAudioPath,
         "-f", "s16le",
         "-ar", "48000",
         "-ac", "2",
         "pipe:1"
     ]);
-    assert.deepEqual(spawnOptions.stdio, ["ignore", "pipe", "inherit"]);
+    assert.deepEqual(spawnOptions.stdio, ["ignore", "pipe", "ignore"]);
     assert.equal(subscribedPlayer, mockAudioPlayer);
     assert(playedResource !== null, "Resource should be passed to audioPlayer.play");
 
     // Play with startMs prepends -ss
     await engine.play({ file_path: trackFileName }, { volume: 100, startMs: 12500 });
     assert.deepEqual(spawnArgs.args, [
+        "-hide_banner", "-loglevel", "error",
         "-ss", "12.5",
         "-i", fullAudioPath,
         "-f", "s16le",
