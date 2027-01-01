@@ -1132,6 +1132,31 @@ function buildServer(ctx) {
             // Node pertama = utama → tulis ke key utama juga supaya jalur
             // playback/failover yang lama ikut membaca node yang dipilih UI.
             if (list[0]) {
+                // Track is playing and the main node would change: the node
+                // cycle destroys the player, so the queue and position would be
+                // lost with no warning. Ask for confirmation instead of wiping
+                // the user's music silently.
+                const switching = String(prevMain.lavaHost || "") !== list[0].host
+                    || Number(prevMain.lavaPort || 0) !== list[0].port;
+                if (switching && stateMod.State.playing && !body.force) {
+                    return res.status(409).json({
+                        error: "Lagu sedang diputar — ganti node akan menghentikan playback dan menghapus queue. Kirim ulang dengan force:true kalau yakin.",
+                        requiresConfirm: true,
+                        playing: stateMod.State.playing?.title || null,
+                    });
+                }
+                // Node publik (serenetia, vinster) memakai Lavalink 4.4/DAVE:
+                // frame audio ditahan saat bot sendirian di VC, jadi track
+                // diterima tapi posisi tetap 0. Node lokal harus tetap utama;
+                // node publik hanya untuk cadangan darurat (butuh allowRemote).
+                const isLocalHost = /^(127\.0\.0\.1|localhost|::1)$/.test(list[0].host);
+                if (!isLocalHost && !body.allowRemote) {
+                    return res.status(409).json({
+                        error: "Node publik tidak mengirim audio (butuh DAVE) — posisi akan tetap 0. Pakai node lokal sebagai utama; kirim allowRemote:true kalau memang mau memaksa.",
+                        requiresConfirm: true,
+                        code: "REMOTE_NODE_NO_AUDIO",
+                    });
+                }
                 cfg.saveNodes(list);
                 cfg.saveRuntime({
                     lavaHost: list[0].host, lavaPort: list[0].port,
