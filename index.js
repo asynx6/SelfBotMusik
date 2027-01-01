@@ -693,7 +693,9 @@ async function joinVC(guildId, channelId, { lavalinkUp } = {}) {
                 && player.node?.rest?.updatePlayer) {
                 const voice = {
                     token: cachedVoice.server.token,
-                    endpoint: cachedVoice.server.endpoint,
+                    // Discord's endpoint carries a trailing /<channelId> path —
+                    // Lavalink must dial host:port only (see patch-poru.js #7).
+                    endpoint: String(cachedVoice.server.endpoint || "").replace(/\/.*$/, ""),
                     sessionId: cachedVoice.state.session_id,
                     channelId: channelId,
                 };

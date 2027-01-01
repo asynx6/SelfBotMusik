@@ -154,6 +154,17 @@ const NODE_CLOSE_DOUBLE_NEW = `            await this.disconnect(event);
             // with the close code, so do not emit it a second time.
             this.poru.emit("debug", this.options.name, \`[Web Socket] Connection closed with Error code: \${event || "Unknown code"}\`);`;
 
+// --- 7. Voice endpoint must be host:port only ---------------------------------
+// Discord's VOICE_SERVER_UPDATE endpoint carries a trailing path
+// (`seas.discord.media:443/<channelId>`). Passing it verbatim to Lavalink
+// makes the node dial `host:port/<channelId>` — some nodes answer
+// 'Failed to connect to voice server'. Strip everything after the first '/'.
+const CONNECTION_TARGET = path.join(__dirname, "..", "node_modules", "poru", "dist", "src", "Player", "Connection.js");
+const CONNECTION_ENDPOINT_OLD = `        this.voice.endpoint = data.endpoint;`;
+const CONNECTION_ENDPOINT_NEW = `        // sbm: strip the trailing /path from the voice endpoint — the node
+        // must dial host:port, not host:port/<channelId>.
+        this.voice.endpoint = String(data.endpoint || "").replace(/\\/.*$/, "");`;
+
 function patch(target, oldText, newText, label, marker) {
     if (!fs.existsSync(target)) {
         console.warn(`[patch-poru] ${label}: poru not installed yet — skipping`);
@@ -176,6 +187,7 @@ function main() {
     patch(NODE_TARGET, NODE_CLOSE_OLD, NODE_CLOSE_NEW, "disable auto-reconnect", "sbm: auto-reconnect disabled");
     patch(NODE_TARGET, NODE_DISCONNECT_OLD, NODE_DISCONNECT_NEW, "disconnect closes connecting sockets", "sbm: always close the socket");
     patch(NODE_TARGET, NODE_CLOSE_DOUBLE_OLD, NODE_CLOSE_DOUBLE_NEW, "single nodeDisconnect emission", "disconnect() already emitted nodeDisconnect");
+    patch(CONNECTION_TARGET, CONNECTION_ENDPOINT_OLD, CONNECTION_ENDPOINT_NEW, "voice endpoint host:port only", "sbm: strip the trailing /path");
 }
 
 if (require.main === module) main();
