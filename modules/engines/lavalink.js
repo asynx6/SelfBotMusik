@@ -65,6 +65,11 @@ class LavalinkEngine extends BaseEngine {
         this._directFallbackRecovered = false;
         this._recoveredAt = 0;
         this._fallbackGen = 0;
+        // startMs of the current play() call. The yt-dlp fallback swaps the
+        // track underneath us and must resume HERE, not at 0: a stall reload
+        // at 210 s was restarting the song because resumeAt only honoured a
+        // user pause.
+        this._pendingStartMs = 0;
         this._activePlayer = null;
         this._onTrackEnd = null;
         this._onQueueEnd = null;
@@ -463,6 +468,7 @@ class LavalinkEngine extends BaseEngine {
         this._directFallbackInFlight = false;
         this._directFallbackRecovered = false;
         this._recoveredAt = 0;
+        this._pendingStartMs = Math.max(0, Number(startMs) || 0);
         this._fallbackGen += 1;
         // Set by this call only; the controller uses it to cache the encoded
         // blob so the next play needs no network resolve at all.
@@ -758,7 +764,19 @@ class LavalinkEngine extends BaseEngine {
         // position they paused at — recovery follows the user, not the other
         // way around.
         const wasPaused = player.paused === true || player.isPaused === true;
-        const resumeAt = wasPaused ? Math.max(0, Number(player.position) || 0) : 0;
+        // Resume where the caller asked us to start: after a stall reload the
+        // controller passes the frozen position as startMs, and the original
+        // (YouTube) track dies immediately before seek() ran — without this the
+        // recovered track restarted at 0.
+        const pending = Math.max(0, Number(this._pendingStartMs) || 0);
+        this._pendingStartMs = 0;
+        const resumeAt = Math.max(
+            wasPaused ? Math.max(0, Number(player.position) || 0) : 0,
+            pending
+        );
+        // The player's position is only as fresh as the last playerUpdate; the
+        // fallback load itself restarts the track, so take the request value.
+        if (pending > 0) player.position = pending;
 
         // The http source reports "Unknown title"/"Unknown artist"; keep the
         // song name the user asked for in the dashboard.
