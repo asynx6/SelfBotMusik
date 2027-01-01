@@ -512,7 +512,7 @@ class PlayerController extends EventEmitter {
         return dropped;
     }
 
-    async playCurrent() {
+    async playCurrent({ startMs = 0 } = {}) {
         this._compactQueue();
         if (this.currentIndex < 0 || this.currentIndex >= this.queue.length) {
             await this._stopInternal();
@@ -546,7 +546,7 @@ class PlayerController extends EventEmitter {
             await this._activateEngine(targetType);
 
             try {
-                await this.currentEngine.play(item.track, { volume: this.effectiveVolume(), startMs: 0 });
+                await this.currentEngine.play(item.track, { volume: this.effectiveVolume(), startMs });
             } catch (err) {
                 // A remote Lavalink node cannot reach /api/stream/:id and may
                 // also fail to resolve by URL. A downloaded file is still
@@ -887,9 +887,11 @@ class PlayerController extends EventEmitter {
                                 console.warn(`[player] fallback LocalEngine gagal: ${e2.message}`);
                             }
                         }
-                        console.log(`[player] stall — reload sekali untuk "${title}"`);
+                        // Resume from where it stopped: a full reload from 0
+                        // made a mid-song hiccup restart the song (and re-resolve).
+                        console.log(`[player] stall — reload sekali untuk "${title}" dari ${frozenAt} ms`);
                         try {
-                            await this.playCurrent();
+                            await this.playCurrent({ startMs: frozenAt });
                             return;
                         } catch (e2) {
                             console.warn(`[player] reload gagal: ${e2.message}`);
