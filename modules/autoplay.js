@@ -29,6 +29,23 @@ const MAX_ARTIST_HOPS = 2;
 // Two titles are the same song when they share this share of the shorter one.
 const SAME_SONG_THRESHOLD = 0.8;
 
+// Rows that can never be played (they came from old tests/demos): empty or
+// "Unknown title" names, the SoundHelix/samplelib demo mp3s, expired SoundCloud
+// HLS links, and the absurd duration the node reports for those. Autoplay used
+// to pick them and then burn three skips on unplayable tracks.
+const JUNK_URI_RE = /(soundhelix\.com|samplelib\.com|playback\.media-streaming\.soundcloud\.cloud)/i;
+const JUNK_TITLE_RE = /^(unknown( title)?|soundhelix.*|.*\.mp3)$/i;
+
+function isJunkCandidate(track) {
+    if (!track) return true;
+    const title = String(track.title || "").trim();
+    if (!title || JUNK_TITLE_RE.test(title)) return true;
+    if (JUNK_URI_RE.test(String(track.uri || ""))) return true;
+    const dur = Number(track.duration_ms ?? track.info?.length ?? 0);
+    if (Number.isFinite(dur) && dur > 3600000 * 3) return true; // 9223372036854775807-style
+    return false;
+}
+
 function normaliseKey(track) {
     if (!track) return "";
     return String(
@@ -172,6 +189,7 @@ function createAutoplayService({
     }
 
     function excluded(track, seed) {
+        if (isJunkCandidate(track)) return true;
         const key = normaliseKey(track);
         if (!key || seen.has(key)) return true;
         if (seed && key === normaliseKey(seed)) return true;
@@ -313,6 +331,7 @@ function createAutoplayService({
 
 module.exports = {
     createAutoplayService,
+    isJunkCandidate,
     similarity,
     buildQueries,
     normaliseKey,

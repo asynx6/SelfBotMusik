@@ -168,3 +168,26 @@ test("topping up the buffer reuses the station pool instead of re-searching", as
     assert.equal(searches, initialSearches, "a refill must come from the pool");
     assert.equal(service.size, 2);
 });
+
+test("junk library rows (Unknown title / SoundHelix / samplelib / HLS) are never autoplayed", async () => {
+    const { isJunkCandidate } = require("../modules/autoplay");
+    assert.equal(isJunkCandidate({ title: "Unknown title", uri: "https://x" }), true);
+    assert.equal(isJunkCandidate({ title: "", uri: "https://x" }), true);
+    assert.equal(isJunkCandidate({ title: "SoundHelix Song 8", uri: "https://www.soundhelix.com/examples/mp3/x.mp3" }), true);
+    assert.equal(isJunkCandidate({ title: "sample", uri: "https://samplelib.com/mp3/sample-15s.mp3" }), true);
+    assert.equal(isJunkCandidate({ title: "Session", uri: "https://playback.media-streaming.soundcloud.cloud/abc/aac_96k" }), true);
+    assert.equal(isJunkCandidate({ title: "Monokrom", artist: "Tulus", uri: "https://www.youtube.com/watch?v=x", duration_ms: 219000 }), false);
+
+    const service = createAutoplayService({
+        isLavalinkReady: () => false,
+        bufferSize: 2,
+        getLibraryCandidates: async () => [
+            { title: "Unknown title", uri: "https://www.soundhelix.com/examples/mp3/SoundHelix-Song-8.mp3" },
+            { title: "SoundHelix-Song-1.mp3", uri: "https://www.soundhelix.com/examples/mp3/SoundHelix-Song-1.mp3" },
+            { title: "Monokrom", artist: "Tulus", uri: "https://www.youtube.com/watch?v=a" },
+        ],
+    });
+    await service.prepare(seed);
+    assert.equal(service.size, 1, "only the real track survives the junk filter");
+    assert.equal((await service.take(seed)).title, "Monokrom");
+});
