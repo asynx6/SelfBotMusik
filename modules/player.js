@@ -142,6 +142,16 @@ async function _searchTracks(poru, query, requester, opts = {}) {
         // The encoded string is node-agnostic, so it still plays here.
         const alt = await _searchViaFallbackRest(q, "ytsearch");
         if (alt?.length) return opts.all ? alt : [alt[0]];
+        // YouTube is login-gated from this IP and intermittently answers empty
+        // even for valid queries; SoundCloud search still works here. Last
+        // resort before telling the user "No results".
+        for (const src of ["scsearch", "ytmsearch"]) {
+            const sc = await safeResolve(poru, { query: q, source: src, requester });
+            if (sc && (sc.loadType === "search" || sc.loadType === "track") && sc.tracks?.length) {
+                console.log(`[search] "${q}" dijawab kosong oleh ytsearch — pakai ${src}`);
+                return opts.all ? sc.tracks : [sc.tracks[0]];
+            }
+        }
         throw new Error("No results");
     }
     if (res.loadType === "track") return [res.tracks[0]];
