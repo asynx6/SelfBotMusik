@@ -818,7 +818,18 @@ class LavalinkEngine extends BaseEngine {
         // sends no frames, and the watchdog needs to know recovery "succeeded"
         // only when position actually moves.
         if (!wasPaused) {
-            const moving = await this._verifyPlaybackProgress(player);
+            // The http fallback stream needs an extra second or two to ship its
+            // first frames on a busy node — the 7 s native verify produced a
+            // false "belum bergerak" warning on songs that then played fine
+            // (QA F5). Give the fallback its own, longer window.
+            const prevVerify = this._nativeVerifyMs;
+            this._nativeVerifyMs = Math.max(prevVerify, 10000);
+            let moving = false;
+            try {
+                moving = await this._verifyPlaybackProgress(player);
+            } finally {
+                this._nativeVerifyMs = prevVerify;
+            }
             if (!moving) console.warn(`[lavalink] fallback "${row.title}" dimuat tapi posisi belum bergerak`);
         }
     }
