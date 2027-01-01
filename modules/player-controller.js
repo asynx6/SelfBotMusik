@@ -936,6 +936,19 @@ class PlayerController extends EventEmitter {
     }
 
     async togglePause() {
+        // Nothing loaded (track died while paused, queue finished, engine gone):
+        // flipping the flag only created a ghost pause the UI could never leave
+        // — POST /api/pause answered {paused:true} with playing=null forever.
+        const hasTrack = this.currentIndex >= 0
+            && this.currentIndex < this.queue.length
+            && !!this.currentEngine;
+        if (!hasTrack) {
+            if (this.paused) {
+                this.paused = false;
+                this._emitState();
+            }
+            return { paused: false, noop: true };
+        }
         if (this.paused) {
             return await this.resume();
         } else {
