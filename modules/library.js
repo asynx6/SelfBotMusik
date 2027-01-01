@@ -78,10 +78,21 @@ function upsertFromLavalink(info) {
     const encoded = typeof info.encoded === "string" && info.encoded ? info.encoded : null;
     const existing = findBySourceKey(sourceKey);
     if (existing) {
+        // A placeholder title persisted earlier ("Unknown title" from the http
+        // source) must be healed on the next sighting with a real name.
+        let row = existing;
+        const freshTitle = String(info.title || "").trim();
+        if (/^unknown( title)?$/i.test(String(row.title || "").trim())
+            && freshTitle && !/^unknown( title)?$/i.test(freshTitle)) {
+            try {
+                db.prepare("UPDATE tracks SET title = ? WHERE id = ?").run(freshTitle, row.id);
+                row = getById(row.id) || row;
+            } catch {}
+        }
         // A row created before the encoded cache existed gains it the first time
         // the track is seen again — no extra resolve needed later.
-        if (encoded && !existing.encoded) return attachEncoded(existing.id, encoded);
-        return existing;
+        if (encoded && !row.encoded) return attachEncoded(row.id, encoded);
+        return row;
     }
 
     const title = info.title || "Unknown";

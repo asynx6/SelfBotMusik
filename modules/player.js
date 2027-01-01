@@ -113,6 +113,21 @@ async function retryOnceOnNodeDrop(fn) {
     }
 }
 
+// The http source reports "Unknown title" for direct URLs (no ID3 read).
+// Use the file name so /api/state and playbackError show something real.
+function _fixUrlTitle(track, query) {
+    if (!track || !track.info) return track;
+    if (!/^https?:\/\//i.test(String(query || ""))) return track;
+    const title = String(track.info.title || "").trim();
+    if (title && !/^unknown( title)?$/i.test(title)) return track;
+    try {
+        let name = decodeURIComponent(new URL(query).pathname.split("/").filter(Boolean).pop() || "");
+        name = name.replace(/\.[a-z0-9]{2,5}$/i, "").trim();
+        if (name) track.info.title = name;
+    } catch {}
+    return track;
+}
+
 async function _searchTracks(poru, query, requester, opts = {}) {
     const node = [...poru.nodes.values()].find((n) => n.isConnected);
     if (!node) throw new Error("Lavalink node terputus — sambungkan ulang: Pengaturan → Koneksi → Hubungkan ke Voice, atau Simpan Lavalink untuk konek ulang");
@@ -154,7 +169,7 @@ async function _searchTracks(poru, query, requester, opts = {}) {
         }
         throw new Error("No results");
     }
-    if (res.loadType === "track") return [res.tracks[0]];
+    if (res.loadType === "track") return [_fixUrlTitle(res.tracks[0], q)];
     // A text query resolves to N candidates. The dashboard user picks ONE —
     // returning a wall of near-duplicates is wrong. Keep `all` as an explicit
     // opt-in only for callers that truly want a playlist's full track list;
@@ -201,7 +216,7 @@ async function _searchTracksAuto(poru, query, requester, extraSources = [], opts
                     lastError = new Error("No results");
                     continue;
                 }
-                if (res.loadType === "track") return { tracks: [res.tracks[0]], playlistName: null };
+                if (res.loadType === "track") return { tracks: [_fixUrlTitle(res.tracks[0], attempt.q)], playlistName: null };
                 if (res.loadType === "search") {
                     return {
                         tracks: opts.all ? res.tracks : [res.tracks[0]],
