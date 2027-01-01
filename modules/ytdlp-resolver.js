@@ -1,6 +1,8 @@
 "use strict";
 
 const path = require("path");
+const fs = require("fs");
+const crypto = require("crypto");
 const { execFile } = require("child_process");
 const binaries = require("./binaries");
 
@@ -10,54 +12,141 @@ const binaries = require("./binaries");
  * On this VPS YouTube answers every Lavalink client with "This video requires
  * login" (bot-check), and lavaplayer's SoundCloud path cannot parse the HLS
  * formats SoundCloud now returns ("Did not detect any supported formats").
- * yt-dlp still resolves SoundCloud fine and hands back a direct media URL that
- * a Lavalink node streams without any plugin involvement (verified: position
- * advances normally).
+ * yt-dlp still resolves SoundCloud fine.
  *
- * Resolves `query` (title/artist text or a URL) to a direct audio URL.
- * Returns { url, title, durationMs } or null. Never throws.
+ * Handing the node yt-dlp's `-g` URL does NOT work: SoundCloud only offers HLS
+ * (playlist.m3u8), which Lavalink loads as an endless stream (duration
+ * 9.2e18) and then plays zero frames — the "posisi tetap 0" stall. Measured:
+ * the same song as m3u8 stays at position 0 forever, while a progressively
+ * downloaded file served over HTTP advances 0 → 5340 → 20340 ms.
+ *
+ * So: download the audio once into a bounded cache and give the node a plain
+ * HTTP URL for that file (served by GET /api/audio/:name next to the dashboard).
+ *
+ * Returns { url, title, durationMs, file } or null. Never throws.
  */
 
-const TIMEOUT_MS = 25000;
+const DOWNLOAD_TIMEOUT_MS = 90000;
+const CACHE_MAX_BYTES = 400 * 1024 * 1024;
 
+function cacheDir() {
+    const dir = path.join(__dirname, "..", "data", "audio-cache");
+    try { fs.mkdirSync(dir, { recursive: true }); } catch { /* ignore */ }
+    return dir;
+}
+
+function baseUrl() {
+    return process.env.STREAM_BASE_URL
+        || `http://127.0.0.1:${Number(process.env.WEB_PORT || 3434)}`;
+}
+
+function ytdlpPath() {
+    try {
+        return binaries.resolveYtdlpPath({ dbValue: process.env.YTDLP_PATH || "" });
+    } catch {
+        return "yt-dlp";
+    }
+}
+
+/**
+ * Keep the cache bounded: the disk sits near full and every cached song is a
+ * few MB. Oldest files go first once the limit is crossed.
+ */
+function pruneCache(keepFile) {
+    const dir = cacheDir();
+    let entries;
+    try {
+        entries = fs.readdirSync(dir)
+            .map((name) => {
+                const p = path.join(dir, name);
+                try {
+                    const st = fs.statSync(p);
+                    return { p, size: st.size, at: st.mtimeMs };
+                } catch { return null; }
+            })
+            .filter(Boolean)
+            .sort((a, b) => a.at - b.at);
+    } catch {
+        return;
+    }
+    let total = entries.reduce((n, e) => n + e.size, 0);
+    for (const e of entries) {
+        if (total <= CACHE_MAX_BYTES) break;
+        if (e.p === keepFile) continue;
+        try { fs.unlinkSync(e.p); total -= e.size; } catch { /* ignore */ }
+    }
+}
+
+function findCached(stem) {
+    const dir = cacheDir();
+    try {
+        for (const name of fs.readdirSync(dir)) {
+            if (name.startsWith(`${stem}.`)) {
+                const p = path.join(dir, name);
+                const st = fs.statSync(p);
+                if (st.size > 0) return { file: p, name };
+            }
+        }
+    } catch { /* ignore */ }
+    return null;
+}
+
+/**
+ * Resolve `query` (title/artist text or a URL) to an HTTP audio URL served by
+ * this process: download once via yt-dlp, then hand the node the cache URL.
+ */
 function resolveAudioUrl(query) {
     const q = String(query || "").trim();
     if (!q) return Promise.resolve(null);
 
-    let ytdlp;
-    try {
-        ytdlp = binaries.resolveYtdlpPath({ dbValue: process.env.YTDLP_PATH || "" });
-    } catch {
-        ytdlp = "yt-dlp";
+    const stem = crypto.createHash("sha1").update(q.toLowerCase()).digest("hex").slice(0, 20);
+    const cached = findCached(stem);
+    if (cached) {
+        // Touch so pruning treats a song that is still in use as fresh.
+        try { fs.utimesSync(cached.file, new Date(), new Date()); } catch { /* ignore */ }
+        return Promise.resolve({
+            url: `${baseUrl()}/api/audio/${encodeURIComponent(cached.name)}`,
+            title: "",
+            durationMs: 0,
+            file: cached.name,
+            cached: true,
+        });
     }
 
-    // Prefer SoundCloud search: it is what actually works from this IP. A
-    // direct URL is passed through as-is.
+    // SoundCloud search is what actually works from this IP; a direct URL is
+    // passed through as-is.
     const target = /^https?:\/\//i.test(q) ? q : `scsearch1:${q}`;
+    const template = path.join(cacheDir(), `${stem}.%(ext)s`);
+    // SoundCloud's `bestaudio` is HLS; yt-dlp downloads it into a real file
+    // (remuxing the fragmented mp4), which is what the node can stream.
     const args = [
         "-f", "bestaudio/best",
         "--no-playlist",
         "--no-warnings",
-        "--print", "%(title)s",
-        "-g",
+        "--no-part",
+        "-o", template,
+        "--print", "after_move:filepath",
+        "--print", "after_move:%(title)s",
         target,
     ];
 
     return new Promise((resolve) => {
-        execFile(ytdlp, args, { timeout: TIMEOUT_MS, maxBuffer: 1024 * 1024 }, (err, stdout) => {
+        execFile(ytdlpPath(), args, { timeout: DOWNLOAD_TIMEOUT_MS, maxBuffer: 4 * 1024 * 1024 }, (err, stdout) => {
             if (err) return resolve(null);
             const lines = String(stdout || "").split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
-            const url = lines.find((l) => /^https?:\/\//i.test(l));
-            if (!url) return resolve(null);
-            const titleLine = lines.find((l) => !/^https?:\/\//i.test(l)) || "";
+            const filePath = lines.find((l) => path.isAbsolute(l) && fs.existsSync(l));
+            if (!filePath) return resolve(null);
+            const title = lines.find((l) => l !== filePath) || "";
+            pruneCache(filePath);
             resolve({
-                url,
-                title: titleLine.slice(0, 200),
+                url: `${baseUrl()}/api/audio/${encodeURIComponent(path.basename(filePath))}`,
+                title: title.slice(0, 200),
                 durationMs: 0,
-                file: path.basename(ytdlp),
+                file: path.basename(filePath),
+                cached: false,
             });
         });
     });
 }
 
-module.exports = { resolveAudioUrl };
+module.exports = { resolveAudioUrl, cacheDir, CACHE_MAX_BYTES };
