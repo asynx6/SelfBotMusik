@@ -47,6 +47,13 @@ function buildServer(ctx) {
     // hostile request cannot make the process buffer megabytes, and keep the
     // dashboard from being framed or MIME-sniffed by another site.
     app.use(express.json({ limit: "64kb" }));
+    // Malformed JSON must answer JSON, not the default HTML stack-trace page.
+    app.use((err, _req, res, next) => {
+        if (err && (err.type === "entity.parse.failed" || err instanceof SyntaxError)) {
+            return res.status(400).json({ error: "JSON tidak valid" });
+        }
+        next(err);
+    });
     app.use(cookieParser());
     app.use((_req, res, next) => {
         res.set("X-Frame-Options", "DENY");
