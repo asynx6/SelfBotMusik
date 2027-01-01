@@ -27,7 +27,7 @@ const binaries = require("./binaries");
  */
 
 const DOWNLOAD_TIMEOUT_MS = 90000;
-const CACHE_MAX_BYTES = 400 * 1024 * 1024;
+const CACHE_MAX_BYTES = 150 * 1024 * 1024;
 
 function cacheDir() {
     const dir = path.join(__dirname, "..", "data", "audio-cache");
@@ -71,6 +71,10 @@ function pruneCache(keepFile) {
     }
     let total = entries.reduce((n, e) => n + e.size, 0);
     for (const e of entries) {
+        if (e.p !== keepFile && e.p.endsWith(".ytdl")) {
+            try { fs.unlinkSync(e.p); total -= e.size; } catch { /* ignore */ }
+            continue;
+        }
         if (total <= CACHE_MAX_BYTES) break;
         if (e.p === keepFile) continue;
         try { fs.unlinkSync(e.p); total -= e.size; } catch { /* ignore */ }
