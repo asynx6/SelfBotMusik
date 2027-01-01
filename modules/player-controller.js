@@ -102,6 +102,8 @@ class PlayerController extends EventEmitter {
         this.volume = 100;
         this.loop = LOOP_MODES.OFF;
         this.paused = false;
+        // Frozen position while paused (null = not paused).
+        this._pausedAtMs = null;
         this.lastError = null;
         // `lastError` is a persistent record of the last failure (tests and
         // audit rely on it). `currentError` is the copy the dashboard shows;
@@ -342,6 +344,14 @@ class PlayerController extends EventEmitter {
             // A manual skip is already handling the advance; a natural end in
             // the same window must not advance a second time.
             if (this._pendingSkips > 0) return;
+
+            // The track ended on its own (e.g. it finished while the user had
+            // it paused). A stale paused flag would then leave the UI stuck in
+            // pause with the next song already loaded.
+            if (this.paused) {
+                this.paused = false;
+                this._pausedAtMs = null;
+            }
 
             // Re-entrancy guard: trackEnd + watchdog + an explicit skip can all
             // land in the same tick. Only the first switch wins.
@@ -883,6 +893,7 @@ class PlayerController extends EventEmitter {
             this.currentIndex = -1;
             this.queue = [];
             this.paused = false;
+            this._pausedAtMs = null;
             this._stopping = false;
             this._emitState();
         }
@@ -922,6 +933,16 @@ class PlayerController extends EventEmitter {
             await this.currentEngine.pause();
         }
         this.paused = true;
+        // The node's position cache (Poru playerUpdateInterval ~5 s) keeps
+        // reporting the pre-pause position for a few seconds, so the dashboard
+        // showed the track "still advancing" while paused. Ask the node once
+        // and freeze the reported position there.
+        try {
+            const live = await this.currentEngine?.getLivePositionMs?.();
+            this._pausedAtMs = Number.isFinite(live) ? live : (this.currentEngine?.getPositionMs?.() ?? null);
+        } catch {
+            this._pausedAtMs = this.currentEngine?.getPositionMs?.() ?? null;
+        }
         this._emitState();
         return { paused: this.paused };
     }
@@ -931,6 +952,7 @@ class PlayerController extends EventEmitter {
             await this.currentEngine.resume();
         }
         this.paused = false;
+        this._pausedAtMs = null;
         this._emitState();
         return { paused: this.paused };
     }
@@ -1144,7 +1166,9 @@ class PlayerController extends EventEmitter {
             : null;
 
         let position = 0;
-        if (this.currentEngine && typeof this.currentEngine.getPositionMs === "function") {
+        if (this.paused && Number.isFinite(this._pausedAtMs)) {
+            position = this._pausedAtMs;
+        } else if (this.currentEngine && typeof this.currentEngine.getPositionMs === "function") {
             try {
                 position = this.currentEngine.getPositionMs() || 0;
             } catch {
