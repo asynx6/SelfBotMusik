@@ -1090,7 +1090,9 @@ poru.on("trackStart", (player, track) => {
     stateMod.patch({ paused: false });
     syncStateFromPlayer();
     broadcastNow();
-    console.log(`▶️  Now playing: ${track?.info?.title || "?"}`);
+    // After a direct-url fallback Poru's track object can arrive without info;
+    // the dashboard state already knows the title, so never log a bare "?".
+    console.log(`▶️  Now playing: ${track?.info?.title || stateMod.State.playing?.title || "Unknown"}`);
 });
 poru.on("trackEnd", (player, track, data) => {
     if (player.guildId !== runtimeMod.Runtime.guildId) return;
