@@ -966,7 +966,21 @@ class PlayerController extends EventEmitter {
         this._emitState();
     }
 
-    async pause() {
+    /**
+     * Pause/resume go through _runTransition so a pause pressed while a play
+     * is still resolving (yt-dlp fallback takes 5-8 s) runs AFTER playCurrent
+     * finishes. Otherwise playCurrent's `this.paused = false` overwrote the
+     * user's pause 1.5-5 s later and the song started playing on its own.
+     */
+    pause() {
+        return this._runTransition(() => this._pauseInternal());
+    }
+
+    resume() {
+        return this._runTransition(() => this._resumeInternal());
+    }
+
+    async _pauseInternal() {
         if (this.currentEngine && typeof this.currentEngine.pause === "function") {
             await this.currentEngine.pause();
         }
@@ -985,7 +999,7 @@ class PlayerController extends EventEmitter {
         return { paused: this.paused };
     }
 
-    async resume() {
+    async _resumeInternal() {
         if (this.currentEngine && typeof this.currentEngine.resume === "function") {
             await this.currentEngine.resume();
         }

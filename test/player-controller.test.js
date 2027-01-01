@@ -1013,3 +1013,28 @@ test("26. engine handoff on a track switch never asks the old engine to leave vo
 
     fs.rmSync(tmpDir, { recursive: true, force: true });
 });
+
+test("pause during a slow play resolve survives playCurrent (pause wins)", async () => {
+    let resolvePlay;
+    class SlowEngine extends MockEngine {
+        async play(trackRow, options = {}) {
+            await new Promise((r) => { resolvePlay = r; });
+            await super.play(trackRow, options);
+        }
+    }
+    const engine = new SlowEngine("lavalink");
+    const controller = new PlayerController({ createLavalinkEngine: () => engine });
+
+    const t = { title: "Slow", uri: "https://yt.com/slow" };
+    const playing = controller.enqueue([t], "user");
+    // play() is pending; user presses pause now
+    await new Promise((r) => setTimeout(r, 10));
+    const pausing = controller.pause();
+    resolvePlay();
+    await playing;
+    const paused = await pausing;
+
+    assert.equal(paused.paused, true, "pause must stick after a slow resolve");
+    assert.equal(controller.paused, true);
+    assert.equal(engine.paused, true, "engine must be left paused");
+});
