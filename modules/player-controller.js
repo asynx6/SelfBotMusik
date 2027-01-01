@@ -783,6 +783,10 @@ class PlayerController extends EventEmitter {
         // track it was created for.
         const gen = ++this._stallGen;
         let handling = false;
+        // Last observed position and when it last moved. Position must KEEP
+        // growing; standing still anywhere (0 or 1500 ms) is a stall.
+        let lastPos = null;
+        let lastProgressAt = startedAt;
         // Async body: a stalled track is reloaded once, which needs await.
         this._stallTimer = setInterval(async () => {
             if (handling) return;
@@ -793,8 +797,9 @@ class PlayerController extends EventEmitter {
             if (this._stopping || this.currentEngine !== engine || gen !== this._stallGen) {
                 return;
             }
-            // A pause the user asked for is not a stall.
-            if (this.paused) return;
+            // A pause the user asked for is not a stall. Give the full window
+            // again after resume.
+            if (this.paused) { lastProgressAt = Date.now(); return; }
 
             let pos = 0;
             try {
@@ -802,18 +807,20 @@ class PlayerController extends EventEmitter {
             } catch {
                 pos = 0;
             }
-            if (pos >= PlayerController.STALL_POSITION_MS) {
-                return this._clearStallWatchdog();
-            }
             // The engine may be recovering this track itself (yt-dlp direct URL
             // resolve takes several seconds), and once it has recovered the
             // track started later than `startedAt` — restart the window instead
             // of counting the resolve time against playback.
             if (engine?.isRecovering?.()) return;
-            // Count from the moment the engine recovered the track, not from
-            // when play() was called: the yt-dlp resolve is not playback time.
             const since = Math.max(startedAt, Number(engine?.recoveredAtMs?.()) || 0);
-            if (Date.now() - since < PlayerController.STALL_TIMEOUT_MS) return;
+            if (since > lastProgressAt) lastProgressAt = since;
+            // Progress, not a threshold: a track frozen at 1500 ms (buffer
+            // decoded, then the stream died) is as silent as one frozen at 0.
+            // Only a growing position proves frames are flowing, so any value
+            // that stops moving for STALL_TIMEOUT_MS is a stall.
+            if (lastPos === null) lastPos = pos;
+            else if (pos > lastPos + 100) { lastPos = pos; lastProgressAt = Date.now(); }
+            if (Date.now() - lastProgressAt < PlayerController.STALL_TIMEOUT_MS) return;
 
             // Second opinion straight from the node. Poru's `player.position`
             // is only as fresh as the last playerUpdate it received, and on a
@@ -825,8 +832,12 @@ class PlayerController extends EventEmitter {
             try {
                 try { live = await engine?.getLivePositionMs?.(); } catch { live = null; }
                 if (this._stopping || this.currentEngine !== engine || gen !== this._stallGen) return;
-                if (Number.isFinite(live) && live >= PlayerController.STALL_POSITION_MS) {
-                    this._clearStallWatchdog();
+                // Live progress counts as progress — but a frozen position
+                // (even above 500 ms) does not clear the watchdog; it is the
+                // exact case we are hunting.
+                if (Number.isFinite(live) && lastPos !== null && live > lastPos + 100) {
+                    lastPos = live;
+                    lastProgressAt = Date.now();
                     return;
                 }
 
@@ -840,8 +851,9 @@ class PlayerController extends EventEmitter {
 
                     this._clearStallWatchdog();
                     const title = curItem?.track?.title || "Unknown";
+                    const frozenAt = Math.max(0, Math.round(Number(lastPos) || 0));
                     const err = new Error(
-                        `Audio tidak keluar untuk "${title}" (posisi tetap 0 selama `
+                        `Audio tidak keluar untuk "${title}" (posisi tetap ${frozenAt} ms selama `
                         + `${Math.round(PlayerController.STALL_TIMEOUT_MS / 1000)} detik) — `
                         + `node Lavalink menerima track tapi tidak mengirim frame audio`
                     );

@@ -811,7 +811,13 @@ test("22. a track that never advances position is reported as stalled, not playi
 });
 
 test("23. a track whose position advances is NOT flagged as stalled", async () => {
-    const engine = new MockEngine("lavalink"); // position = 1234
+    // Position must KEEP growing — a constant value is a stall no matter how
+    // large it is.
+    class MovingEngine extends MockEngine {
+        getPositionMs() { return Math.min(150000, 1234 + (Date.now() - t0)); }
+    }
+    const t0 = Date.now();
+    const engine = new MovingEngine("lavalink");
     const controller = new PlayerController({
         isLavalinkReady: () => true,
         createLavalinkEngine: () => engine,
@@ -822,6 +828,26 @@ test("23. a track whose position advances is NOT flagged as stalled", async () =
     await new Promise((r) => setTimeout(r, 1400));
 
     assert.equal(controller.currentError, null, "healthy playback must not raise a banner");
+    controller.constructor.STALL_TIMEOUT_MS = 15000;
+    await controller.destroy();
+});
+
+test("23a. a track frozen at 1500 ms (buffer decoded then stream dies) IS a stall", async () => {
+    class FrozenEngine extends MockEngine {
+        getPositionMs() { return 1500; }
+    }
+    const engine = new FrozenEngine("lavalink");
+    const controller = new PlayerController({
+        isLavalinkReady: () => true,
+        createLavalinkEngine: () => engine,
+    });
+    controller.constructor.STALL_TIMEOUT_MS = 300;
+
+    await controller.enqueue([{ id: 97, title: "Frozen Song", uri: "https://yt.com/f" }], "user");
+    await new Promise((r) => setTimeout(r, 1400));
+
+    assert.ok(controller.lastError, "a track frozen above 500 ms must be reported");
+    assert.match(controller.lastError.message, /posisi tetap 1500 ms/i);
     controller.constructor.STALL_TIMEOUT_MS = 15000;
     await controller.destroy();
 });
