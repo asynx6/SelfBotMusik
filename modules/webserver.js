@@ -116,6 +116,7 @@ function buildServer(ctx) {
         if (req.path.startsWith("/auth/") || req.path === "/auth") return next();
         // Allow unauthenticated internal audio streaming for local Lavalink
         if (req.path.startsWith("/stream/")) return next();
+        if (req.path.startsWith("/audio/")) return next();
         if (auth.verifyToken(req)) return next();
         res.status(401).json({ error: "Unauthorized", unAuthed: true });
     });
@@ -1272,6 +1273,79 @@ function buildServer(ctx) {
             }
         } catch (e) {
             console.error("api/stream error:", e.message);
+            res.status(500).send("Stream error");
+        }
+    });
+
+    // Audio cache: files downloaded by modules/ytdlp-resolver.js so the node
+    // gets a progressive file instead of an unplayable HLS URL. Same gate as
+    // /api/stream (loopback or HMAC stream token) — the node has no cookie.
+    const AUDIO_TYPES = {
+        m4a: "audio/mp4",
+        mp4: "audio/mp4",
+        webm: "audio/webm",
+        opus: "audio/ogg",
+        ogg: "audio/ogg",
+        mp3: "audio/mpeg",
+    };
+    app.get("/api/audio/:name", (req, res) => {
+        try {
+            const isLoopback = ["127.0.0.1", "::1", "::ffff:127.0.0.1"]
+                .includes(req.socket?.remoteAddress);
+            const tokenOk = typeof req.query.token === "string"
+                && req.query.token === auth.streamToken();
+            if (!isLoopback && !tokenOk && !auth.verifyToken(req)) {
+                return res.status(401).send("Unauthorized");
+            }
+            // basename() only: the name comes from the URL.
+            const name = path.basename(String(req.params.name || ""));
+            if (!/^[a-f0-9]{8,40}\.[a-z0-9]{2,5}$/i.test(name)) {
+                return res.status(400).send("Invalid name");
+            }
+            const fs = require("fs");
+            const filePath = path.join(__dirname, "..", "data", "audio-cache", name);
+            if (!fs.existsSync(filePath)) return res.status(404).send("File missing");
+            const stat = fs.statSync(filePath);
+            const fileSize = stat.size;
+            const ext = name.split(".").pop().toLowerCase();
+            const contentType = AUDIO_TYPES[ext] || "application/octet-stream";
+
+            const range = req.headers.range;
+            if (range) {
+                const m = /^bytes=(\d*)-(\d*)$/.exec(String(range).trim());
+                if (!m || (m[1] === "" && m[2] === "")) {
+                    res.writeHead(416, { "Content-Range": `bytes */${fileSize}` });
+                    return res.end();
+                }
+                let start = m[1] === "" ? Math.max(0, fileSize - parseInt(m[2], 10)) : parseInt(m[1], 10);
+                let end = m[2] === "" || m[1] === "" ? fileSize - 1 : parseInt(m[2], 10);
+                if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0
+                    || start >= fileSize || end < start) {
+                    res.writeHead(416, { "Content-Range": `bytes */${fileSize}` });
+                    return res.end();
+                }
+                if (end >= fileSize) end = fileSize - 1;
+                res.writeHead(206, {
+                    "Content-Range": `bytes ${start}-${end}/${fileSize}`,
+                    "Accept-Ranges": "bytes",
+                    "Content-Length": (end - start) + 1,
+                    "Content-Type": contentType,
+                });
+                const file = fs.createReadStream(filePath, { start, end });
+                file.on("error", () => { try { res.destroy(); } catch {} });
+                file.pipe(res);
+                return;
+            }
+            res.writeHead(200, {
+                "Content-Length": fileSize,
+                "Content-Type": contentType,
+                "Accept-Ranges": "bytes",
+            });
+            const file = fs.createReadStream(filePath);
+            file.on("error", () => { try { res.destroy(); } catch {} });
+            file.pipe(res);
+        } catch (e) {
+            console.error("api/audio error:", e.message);
             res.status(500).send("Stream error");
         }
     });
