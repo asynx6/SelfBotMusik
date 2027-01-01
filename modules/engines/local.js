@@ -108,6 +108,10 @@ class LocalEngine extends BaseEngine {
                 channelId: this.channelId,
                 guildId: this.guildId,
                 adapterCreator,
+                // Networking-level trace ([NW] ws/udp transitions) behind an env
+                // flag: diagnosing the "connecting -> connecting forever" stall
+                // without it is guesswork.
+                debug: process.env.SBM_VOICE_DEBUG === "1",
                 selfDeaf: true,
                 selfMute: false
             });

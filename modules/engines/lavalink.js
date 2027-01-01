@@ -866,6 +866,11 @@ class LavalinkEngine extends BaseEngine {
         const rest = player?.node?.rest;
         if (!rest?.updatePlayer) return; // mocks / no REST client: nothing to ask
         const pausedAt = Math.max(0, Number(player.position) || 0);
+        // A track that never reached a real position (pausedAt 0 / stuck) is
+        // not a "stale pause flag": re-issuing paused:false against it just
+        // re-arms a dead stream, and the controller's stall watchdog must own
+        // recovery instead (QA F1: this fired 3x at pos 0 before fallback).
+        if (pausedAt <= 0) return;
         const deadline = Date.now() + timeoutMs;
         for (;;) {
             const live = await this.getLivePositionMs();

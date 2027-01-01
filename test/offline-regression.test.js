@@ -146,6 +146,7 @@ test("a downloaded track that stalls through Lavalink falls back to LocalEngine 
         createLavalinkEngine: () => new SilentLavalink(),
     });
     controller.constructor.STALL_TIMEOUT_MS = 250;
+    controller.constructor.STALL_FIRST_START_MS = 250;
 
     await controller.enqueue([{ id: 1, title: "Offline", file_path: "1.webm" }], "u");
     assert.equal(controller.currentEngineType, "lavalink");
