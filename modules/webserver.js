@@ -632,16 +632,32 @@ function buildServer(ctx) {
     app.post("/api/volume", async (req, res) => {
         try {
             if (!pc) return res.status(503).json({ error: "Player controller not available" });
-            return res.json({ ok: true, ...(await pc.setVolume(req.body?.volume ?? 100)) });
+            // A missing volume is not "maximum": reject anything that is not a
+            // real number instead of letting NaN coerce to 100.
+            const raw = req.body?.volume;
+            const num = typeof raw === "string" && raw.trim() !== "" ? Number(raw) : raw;
+            if (typeof num !== "number" || !Number.isFinite(num)) {
+                return res.status(400).json({ error: "volume harus berupa angka 0..100" });
+            }
+            return res.json({ ok: true, ...(await pc.setVolume(num)) });
         } catch (e) { res.status(400).json({ error: e.message }); }
     });
 
     app.post("/api/loop", async (req, res) => {
         try {
             if (!pc) return res.status(503).json({ error: "Player controller not available" });
-            const explicit = (req.body && Number.isInteger(req.body.mode));
-            const r = explicit ? pc.setLoop(req.body.mode) : pc.cycleLoop();
-            return res.json({ ok: true, ...r });
+            // Explicit mode must be 0..2 — a typo used to cycle the mode instead,
+            // so "mode":"x" silently changed loop and hid the client bug.
+            const hasMode = req.body != null && Object.prototype.hasOwnProperty.call(req.body, "mode");
+            if (hasMode) {
+                const mode = req.body.mode;
+                const n = typeof mode === "string" && mode.trim() !== "" ? Number(mode) : mode;
+                if (!Number.isInteger(n) || n < 0 || n > 2) {
+                    return res.status(400).json({ error: "mode harus 0, 1, atau 2" });
+                }
+                return res.json({ ok: true, ...pc.setLoop(n) });
+            }
+            return res.json({ ok: true, ...pc.cycleLoop() });
         } catch (e) { res.status(400).json({ error: e.message }); }
     });
 

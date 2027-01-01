@@ -620,3 +620,16 @@ test("POST /api/pause is idempotent (double-click never resumes)", async () => {
     await request("POST", "/api/resume");
     await request("POST", "/api/stop");
 });
+test("POST /api/volume and /api/loop reject values that are not numbers in range", async () => {
+    const badVol = await request("POST", "/api/volume", { volume: "abc" });
+    assert.equal(badVol.status, 400);
+    const noVol = await request("POST", "/api/volume", {});
+    assert.equal(noVol.status, 400);
+
+    const badLoop = await request("POST", "/api/loop", { mode: "x" });
+    assert.equal(badLoop.status, 400);
+    const nullLoop = await request("POST", "/api/loop", { mode: null });
+    assert.equal(nullLoop.status, 400);
+    const okLoop = await request("POST", "/api/loop", { mode: 0 });
+    assert.equal(okLoop.status, 200);
+});
