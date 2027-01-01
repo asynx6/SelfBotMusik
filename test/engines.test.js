@@ -559,3 +559,29 @@ test("LavalinkEngine: handoff destroy detaches the player without sending an op-
     assert.equal(destroyPlayerCalled, "g1", "node-side player is still cleaned up");
     assert.equal(mockPlayer.queue.length, 0);
 });
+
+test("LavalinkEngine.resume re-issues paused:false when position does not move", async () => {
+    const mockPoru = new EventEmitter();
+    mockPoru.players = new Map();
+    const updates = [];
+    const mockPlayer = new EventEmitter();
+    mockPlayer.guildId = "g1";
+    mockPlayer.position = 5000;
+    mockPlayer.resume = async () => {};
+    mockPlayer.node = {
+        rest: {
+            updatePlayer: async (payload) => { updates.push(payload); },
+            // Node says the position is frozen at the pause point.
+            getAllPlayers: async () => [{ guildId: "g1", state: { position: 5000 } }],
+        },
+    };
+    mockPoru.players.set("g1", mockPlayer);
+
+    const engine = new LavalinkEngine({ poru: mockPoru, guildId: "g1" });
+    engine._verifyResumed = (p) => LavalinkEngine.prototype._verifyResumed.call(engine, p, 50);
+    await engine.resume();
+    await engine._resumeVerify;
+
+    assert.equal(updates.length, 1, "must re-send updatePlayer");
+    assert.equal(updates[0].data.paused, false);
+});

@@ -812,6 +812,34 @@ class LavalinkEngine extends BaseEngine {
         } else if (typeof player.pause === "function") {
             await player.pause(false);
         }
+        // Fire and forget: the dashboard must not wait 3 s for the check, and
+        // a slow node would otherwise make the resume button feel broken.
+        this._resumeVerify = this._verifyResumed(player).catch(() => {});
+    }
+
+    /**
+     * After a resume the node can answer 200 to `paused:false` and still send
+     * no audio frames (long pause -> stale stream). Nothing noticed until the
+     * 15 s stall watchdog fired. Watch the live position for a few seconds and
+     * if it does not move re-issue `paused:false` (no seek: a laggy playerUpdate
+     * must not rewind audible audio) so recovery happens in ~4 s.
+     */
+    async _verifyResumed(player, timeoutMs = 3000) {
+        const rest = player?.node?.rest;
+        if (!rest?.updatePlayer) return; // mocks / no REST client: nothing to ask
+        const pausedAt = Math.max(0, Number(player.position) || 0);
+        const deadline = Date.now() + timeoutMs;
+        for (;;) {
+            const live = await this.getLivePositionMs();
+            if (live === null) return; // node cannot be asked: leave it to the watchdog
+            if (live > pausedAt + 100) return; // moving: resume really worked
+            if (Date.now() >= deadline) break;
+            await new Promise((r) => setTimeout(r, 600));
+        }
+        console.warn(`[lavalink] resume tidak bergerak (pos ${pausedAt}) — kirim ulang paused:false`);
+        try {
+            await rest.updatePlayer({ guildId: this.guildId, data: { paused: false } });
+        } catch { /* watchdog still covers a node that refuses */ }
     }
 
     async stop() {
