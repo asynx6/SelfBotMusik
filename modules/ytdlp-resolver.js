@@ -3,7 +3,7 @@
 const path = require("path");
 const fs = require("fs");
 const crypto = require("crypto");
-const { execFile } = require("child_process");
+const { execFile, execFileSync } = require("child_process");
 const binaries = require("./binaries");
 
 /**
@@ -96,6 +96,24 @@ function findCached(stem) {
 }
 
 /**
+ * Real duration of an audio file in ms (ffprobe), 0 when unknown. Used so the
+ * watchdog knows where the downloaded file actually ends even when the library
+ * row's metadata is wrong (F3).
+ */
+function probeDurationMs(file) {
+    try {
+        const out = execFileSync(
+            process.env.FFPROBE_PATH || "ffprobe",
+            ["-v", "error", "-show_entries", "format=duration", "-of", "default=noprint_wrappers=1:nokey=1", file],
+            { timeout: 10_000, maxBuffer: 64 * 1024 },
+        );
+        const sec = parseFloat(String(out).trim());
+        return Number.isFinite(sec) && sec > 0 ? Math.round(sec * 1000) : 0;
+    } catch {
+        return 0;
+    }
+}
+/**
  * Resolve `query` (title/artist text or a URL) to an HTTP audio URL served by
  * this process: download once via yt-dlp, then hand the node the cache URL.
  */
@@ -129,7 +147,7 @@ function resolveAudioUrl(query) {
         return Promise.resolve({
             url: `${baseUrl()}/api/audio/${encodeURIComponent(hit.name)}`,
             title: "",
-            durationMs: 0,
+            durationMs: probeDurationMs(hit.file),
             file: hit.name,
             cached: true,
         });
@@ -175,7 +193,7 @@ function download(q) {
             resolve({
                 url: `${baseUrl()}/api/audio/${encodeURIComponent(path.basename(filePath))}`,
                 title: title.slice(0, 200),
-                durationMs: 0,
+                durationMs: probeDurationMs(filePath),
                 file: path.basename(filePath),
                 cached: false,
             });

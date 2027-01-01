@@ -789,6 +789,14 @@ class LavalinkEngine extends BaseEngine {
         } catch { /* info may be frozen */ }
 
         console.log(`[lavalink] direct-url fallback → "${row.title || hit.title}" (${hit.file})`);
+        // The downloaded file's real duration can be far shorter than the
+        // library row's metadata (F3: row said 20 min, file was 214 s). Cache
+        // it so the watchdog reads the real end instead of reloading forever.
+        if (Number.isFinite(hit.durationMs) && hit.durationMs > 0) {
+            this._fallbackDurationMs = hit.durationMs;
+        } else {
+            this._fallbackDurationMs = 0;
+        }
         player.position = resumeAt;
         player.isPlaying = !wasPaused;
         player.paused = wasPaused;
@@ -897,6 +905,10 @@ class LavalinkEngine extends BaseEngine {
      * uses this to tell "finished" from "stalled".
      */
     getLoadedDurationMs() {
+        // After a yt-dlp fallback the loaded http track's metadata length is
+        // authoritative (often 0), so prefer the resolved file's real duration.
+        const fb = Number(this._fallbackDurationMs) || 0;
+        if (fb > 0) return fb;
         const player = this._getPlayer();
         const len = Number(player?.currentTrack?.info?.length) || 0;
         return len > 0 ? len : 0;
