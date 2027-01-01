@@ -1145,6 +1145,12 @@ function buildServer(ctx) {
             // Terima body array mentah atau {nodes:[...]} — QA memanggil keduanya.
             let list = Array.isArray(body) ? body : (Array.isArray(body.nodes) ? body.nodes : null);
             if (!list) return res.status(400).json({ error: "nodes harus berupa array" });
+            // An empty list silently wiped the saved node passwords (they are
+            // only matched by host:port against the previous list) with no way
+            // to recover them through the API.
+            if (list.length === 0) {
+                return res.status(400).json({ error: "minimal satu node harus ada", code: "NODES_EMPTY" });
+            }
             // Password yang tidak dikirim (undefined/"") = pakai yang tersimpan
             // untuk host:port yang sama, supaya UI tidak perlu menampilkan secret.
             // Never borrow another node's password (see config.resolveNodePasswords).

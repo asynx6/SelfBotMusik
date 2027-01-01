@@ -633,3 +633,12 @@ test("POST /api/volume and /api/loop reject values that are not numbers in range
     const okLoop = await request("POST", "/api/loop", { mode: 0 });
     assert.equal(okLoop.status, 200);
 });
+
+test("PUT /api/lavalink-nodes with an empty list is rejected and keeps the saved nodes", async () => {
+    const before = await request("GET", "/api/lavalink-nodes");
+    const res = await request("PUT", "/api/lavalink-nodes", { nodes: [] });
+    assert.equal(res.status, 400);
+    assert.equal(res.json.code, "NODES_EMPTY");
+    const after = await request("GET", "/api/lavalink-nodes");
+    assert.equal(after.json.nodes.length, before.json.nodes.length);
+});
