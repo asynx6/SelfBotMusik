@@ -753,6 +753,13 @@ class LavalinkEngine extends BaseEngine {
         // gone. Pushing this one now would hijack the new song.
         if (gen !== this._fallbackGen || this._currentRow !== row) return;
 
+        // The user may have pressed pause while yt-dlp was resolving. Swapping
+        // the track underneath them must not clear the pause flag or lose the
+        // position they paused at — recovery follows the user, not the other
+        // way around.
+        const wasPaused = player.paused === true;
+        const resumeAt = wasPaused ? Math.max(0, Number(player.position) || 0) : 0;
+
         // The http source reports "Unknown title"/"Unknown artist"; keep the
         // song name the user asked for in the dashboard.
         try {
@@ -763,17 +770,30 @@ class LavalinkEngine extends BaseEngine {
         } catch { /* info may be frozen */ }
 
         console.log(`[lavalink] direct-url fallback → "${row.title || hit.title}" (${hit.file})`);
-        player.position = 0;
-        player.isPlaying = true;
-        player.paused = false;
+        player.position = resumeAt;
+        player.isPlaying = !wasPaused;
+        player.paused = wasPaused;
         player.currentTrack = loaded;
+        // `paused` must mirror the user: a paused player that gets `paused:false`
+        // here would start the recovered track behind the user's back.
         await player.node.rest.updatePlayer({
             guildId: this.guildId,
-            data: { track: { encoded: loaded.track }, paused: false },
+            data: {
+                track: { encoded: loaded.track },
+                paused: wasPaused,
+                ...(resumeAt > 0 ? { position: resumeAt } : {}),
+            },
         });
         this.lastResolvedEncoded = null;
         this._directFallbackRecovered = true;
         this._recoveredAt = Date.now();
+        // Verify the node really switched: a stale voice session answers OK and
+        // sends no frames, and the watchdog needs to know recovery "succeeded"
+        // only when position actually moves.
+        if (!wasPaused) {
+            const moving = await this._verifyPlaybackProgress(player);
+            if (!moving) console.warn(`[lavalink] fallback "${row.title}" dimuat tapi posisi belum bergerak`);
+        }
     }
 
     async pause() {
