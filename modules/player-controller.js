@@ -104,6 +104,11 @@ class PlayerController extends EventEmitter {
         this.paused = false;
         // Frozen position while paused (null = not paused).
         this._pausedAtMs = null;
+        // A pause pressed while /api/play is still resolving (search + fallback
+        // take seconds) runs IMMEDIATELY — no play transition is queued yet —
+        // and the later playCurrent() would overwrite it with paused:false.
+        // The flag carries the request into playCurrent instead.
+        this._pauseRequested = false;
         this.lastError = null;
         // `lastError` is a persistent record of the last failure (tests and
         // audit rely on it). `currentError` is the copy the dashboard shows;
@@ -575,7 +580,16 @@ class PlayerController extends EventEmitter {
                 }
             }
 
+            // A pause that arrived while this play was resolving (no transition
+            // was queued, _pauseInternal already ran and set the flag) must win
+            // over the fresh paused:false — the user pressed pause after play.
             this.paused = false;
+            this._pausedAtMs = null;
+            if (this._pauseRequested) {
+                this._pauseRequested = false;
+                console.log("[player] pause tertunda selama resolve play — diterapkan setelah track dimuat");
+                await this._pauseInternal();
+            }
             // A successful play clears the banner. `lastError` stays as the
             // persistent record of the previous failure.
             this.currentError = null;
@@ -1011,6 +1025,11 @@ class PlayerController extends EventEmitter {
      * user's pause 1.5-5 s later and the song started playing on its own.
      */
     pause() {
+        // A pause/resume pressed while /api/play is still resolving arrives
+        // with no play transition queued: _pauseInternal runs immediately and
+        // the later playCurrent() would overwrite paused with false. Set
+        // _pauseRequested BEFORE queueing so playCurrent honours it.
+        this._pauseRequested = true;
         return this._runTransition(() => this._pauseInternal());
     }
 
