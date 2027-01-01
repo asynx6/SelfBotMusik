@@ -1158,12 +1158,16 @@ function buildServer(ctx) {
                 // Node publik (serenetia, vinster) memakai Lavalink 4.4/DAVE:
                 // frame audio ditahan saat bot sendirian di VC, jadi track
                 // diterima tapi posisi tetap 0. Node lokal harus tetap utama;
-                // node publik hanya untuk cadangan darurat (butuh allowRemote).
+                // node publik hanya untuk search, bukan playback.
                 const isLocalHost = /^(127\.0\.0\.1|localhost|::1)$/.test(list[0].host);
-                if (!isLocalHost && !body.allowRemote) {
+                // Same rule as the automatic failover (poru-manager.nodeCandidates):
+                // a public node accepts the track but sends no frames. allowRemote
+                // used to override this and left playback dead at position 0 with no
+                // verification, so it is now only an escape hatch via env.
+                if (!isLocalHost && process.env.SBM_ALLOW_REMOTE_PLAYBACK !== "1") {
                     return res.status(409).json({
-                        error: "Node publik tidak mengirim audio (butuh DAVE) — posisi akan tetap 0. Pakai node lokal sebagai utama; kirim allowRemote:true kalau memang mau memaksa.",
-                        requiresConfirm: true,
+                        error: "Node publik tidak mengirim audio (butuh DAVE) — posisi akan tetap 0. Node publik hanya untuk search; pakai node lokal sebagai utama (escape hatch: env SBM_ALLOW_REMOTE_PLAYBACK=1).",
+                        requiresConfirm: false,
                         code: "REMOTE_NODE_NO_AUDIO",
                     });
                 }
