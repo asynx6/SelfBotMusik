@@ -193,7 +193,8 @@ async function main() {
         await sleep(40000); // long pause, the reported failure mode
         const p1 = (await state()).position;
         if (p1 - p0 > 2000) throw new Error(`position advanced while paused: ${p0}->${p1}`);
-        await api("/api/pause", { method: "POST", body: {} });
+        // /api/pause is idempotent (8b53704) — resume must use /api/resume.
+        await api("/api/resume", { method: "POST", body: {} });
         await waitFor(async () => (await state()).paused === false, 5000, "paused=false");
         const adv = await positionAdvances(2000, 20000);
         return `paused at ${p0} for 40s, resumed to ${adv.to}`;
