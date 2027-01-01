@@ -158,3 +158,31 @@ test("prefetch is requested when the queue is about to run out", async () => {
     assert.equal(seeds.length, 1);
     assert.equal(seeds[0].title, "Online 1");
 });
+
+test("a failed autoplay pick is retried instead of ending playback", async () => {
+    const { controller } = harness({ isLavalinkReady: () => true });
+    let picks = 0;
+    const candidates = [online(98), online(99), online(100)];
+    controller.setAutoplayProvider(() => candidates[picks++] || null);
+
+    // playCurrent fails (synth error) for the first autoplay candidate only.
+    const realPlay = controller.playCurrent.bind(controller);
+    let failedOnce = false;
+    controller.playCurrent = async function patched() {
+        const cur = this.queue[this.currentIndex];
+        if (cur && cur.requester === "Autoplay" && !failedOnce) {
+            failedOnce = true;
+            return this._skipForward(cur);
+        }
+        return realPlay();
+    };
+
+    await controller.enqueue([online(1)], "user");
+    await controller.next();
+    await new Promise((r) => setTimeout(r, 10));
+
+    assert.equal(picks, 2, "autoplay should be asked again after the dud");
+    assert.ok(controller.queue.some((i) => i.track && i.track.title === "Online 99"),
+        "the retry candidate is queued");
+    assert.ok(controller.currentIndex >= 0, "playback continues");
+});

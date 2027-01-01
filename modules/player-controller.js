@@ -124,6 +124,9 @@ class PlayerController extends EventEmitter {
         // every new track; one reload recovers a transient node hiccup without
         // silently burning through the queue.
         this._stallRetries = 0;
+        // Autoplay candidates that failed to load in a row (bounded retry so a
+        // book of dead links cannot spin forever).
+        this._autoplayRetries = 0;
         // Guards against two track-switch triggers running at once (see _wireEngineListeners).
         this._switching = false;
         // Serializes engine handoffs (see _activateEngine).
@@ -569,6 +572,7 @@ class PlayerController extends EventEmitter {
             // A successful play clears the banner. `lastError` stays as the
             // persistent record of the previous failure.
             this.currentError = null;
+            this._autoplayRetries = 0;
             // Cache the blob the node accepted: the next play of this row is a
             // local lookup instead of a resolve that can fail on a busy node.
             this._cacheEncoded(item.track, this.currentEngine?.lastResolvedEncoded);
@@ -618,7 +622,26 @@ class PlayerController extends EventEmitter {
             }
             this.currentIndex = 0;
             await this.playCurrent();
+        } else if (this.autoplayEnabled && this._onTrackEndAutoplay && failedItem
+            && String(failedItem.requester || "").toLowerCase() === "autoplay"
+            && this._autoplayRetries < 2) {
+            // The autoplay pick itself failed to load (library rows with dead
+            // YouTube links are common). Try another candidate instead of
+            // ending playback on the first dud — bounded to 2 retries.
+            this._autoplayRetries += 1;
+            let nextTrack = null;
+            try { nextTrack = await this._onTrackEndAutoplay(failedItem.track || null); } catch (e) {
+                console.error("Autoplay error:", e.message);
+            }
+            if (nextTrack) {
+                this.queue.push({ track: nextTrack, requester: "Autoplay" });
+                this.currentIndex = this.queue.length - 1;
+                await this.playCurrent();
+                return;
+            }
+            await this._stopInternal();
         } else {
+            this._autoplayRetries = 0;
             await this._stopInternal();
         }
     }
