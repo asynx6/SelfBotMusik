@@ -20,10 +20,10 @@ const WEB_PORT = Number(process.env.WEB_PORT || 3434);
 // Process-level safety nets. Lavalink / Poru sometimes throws inside
 // timers or async microtasks. We log and keep running instead of dying.
 process.on("uncaughtException", (err) => {
-    console.error("⚠️  uncaughtException:", err?.message || err);
+    console.error("⚠️  uncaughtException:", err?.stack || err?.message || err);
 });
 process.on("unhandledRejection", (reason) => {
-    console.error("⚠️  unhandledRejection:", reason?.message || reason);
+    console.error("⚠️  unhandledRejection:", reason?.stack || reason?.message || reason);
 });
 
 let db;
