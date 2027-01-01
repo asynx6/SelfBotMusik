@@ -757,7 +757,7 @@ class LavalinkEngine extends BaseEngine {
         // the track underneath them must not clear the pause flag or lose the
         // position they paused at — recovery follows the user, not the other
         // way around.
-        const wasPaused = player.paused === true;
+        const wasPaused = player.paused === true || player.isPaused === true;
         const resumeAt = wasPaused ? Math.max(0, Number(player.position) || 0) : 0;
 
         // The http source reports "Unknown title"/"Unknown artist"; keep the
