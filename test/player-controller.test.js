@@ -1038,3 +1038,29 @@ test("pause during a slow play resolve survives playCurrent (pause wins)", async
     assert.equal(controller.paused, true);
     assert.equal(engine.paused, true, "engine must be left paused");
 });
+
+test("23e. the stall reload resumes from the frozen position instead of restarting at 0", async () => {
+    // QA F1: a mid-song stall reloaded playCurrent() from 0, so a 3.5 minute
+    // song started over. The reload must pass the frozen position through.
+    class FrozenAt215s extends MockEngine {
+        getPositionMs() { return 215040; }
+    }
+    const engine = new FrozenAt215s("lavalink");
+    const calls = [];
+    const origPlay = engine.play.bind(engine);
+    engine.play = async (t, opts) => { calls.push(opts?.startMs); return origPlay(t, opts); };
+
+    const controller = new PlayerController({
+        isLavalinkReady: () => true,
+        createLavalinkEngine: () => engine,
+    });
+    controller.constructor.STALL_TIMEOUT_MS = 300;
+
+    await controller.enqueue([{ id: 98, title: "Long Song", uri: "https://yt.com/l" }], "user");
+    await new Promise((r) => setTimeout(r, 1500));
+
+    assert.ok(calls.length >= 2, "the stall must trigger a reload");
+    assert.equal(calls[calls.length - 1], 215040, "reload must resume from the stalled position");
+    controller.constructor.STALL_TIMEOUT_MS = 15000;
+    await controller.destroy();
+});
