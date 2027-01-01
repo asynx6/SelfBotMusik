@@ -72,9 +72,12 @@ export default function BottomPlayer() {
     ? Math.min(100, (position / current.duration) * 100)
     : 0;
 
+  // /api/pause is idempotent (double-click must not resume), so the button
+  // picks the endpoint from the current state instead of toggling server-side.
   const handleTogglePlay = async () => {
     try {
-      await api.pause();
+      if (state.paused) await api.resume();
+      else await api.pause();
     } catch (e) {
       console.error(e);
     }

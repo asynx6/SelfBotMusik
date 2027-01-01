@@ -48,6 +48,7 @@ export const api = {
   skip: () => apiFetch("/api/skip", { method: "POST" }),
   stop: () => apiFetch("/api/stop", { method: "POST" }),
   pause: () => apiFetch("/api/pause", { method: "POST" }),
+  resume: () => apiFetch("/api/resume", { method: "POST" }),
   setVolume: (volume) => apiFetch("/api/volume", { method: "POST", body: JSON.stringify({ volume }) }),
   setLoop: (mode) => apiFetch("/api/loop", { method: "POST", body: JSON.stringify({ mode }) }),
   clearQueue: () => apiFetch("/api/clear", { method: "POST" }),
