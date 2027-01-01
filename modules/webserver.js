@@ -617,6 +617,15 @@ function buildServer(ctx) {
         } catch (e) { res.status(400).json({ error: e.message }); }
     });
 
+    app.post("/api/resume", async (_req, res) => {
+        try {
+            if (!pc) return res.status(503).json({ error: "Player controller not available" });
+            // Idempotent: resuming when nothing is paused is a no-op, not an error.
+            if (!pc.paused) return res.json({ ok: true, paused: false, noop: true });
+            return res.json({ ok: true, ...(await pc.resume()) });
+        } catch (e) { res.status(400).json({ error: e.message }); }
+    });
+
     app.post("/api/volume", async (req, res) => {
         try {
             if (!pc) return res.status(503).json({ error: "Player controller not available" });

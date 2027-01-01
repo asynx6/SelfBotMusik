@@ -348,6 +348,15 @@ test("Legacy endpoints route through PlayerController", async () => {
     assert.equal(paused.json.ok, true);
     assert.equal(paused.json.paused, true);
 
+    const resumed = await request("POST", "/api/resume");
+    assert.equal(resumed.status, 200, "/api/resume must exist");
+    assert.equal(resumed.json.paused, false);
+    assert.equal(controller.paused, false);
+
+    const again = await request("POST", "/api/resume");
+    assert.equal(again.status, 200);
+    assert.equal(again.json.noop, true, "resume when not paused is a no-op");
+
     const vol = await request("POST", "/api/volume", { volume: 42 });
     assert.equal(vol.status, 200);
     assert.equal(controller.volume, 42);
