@@ -338,11 +338,16 @@ function createDownloadManager({
         // yt-dlp fails with `ERROR: [DRM] The requested site is known to use
         // DRM protection`. Those rows carry no direct media URL, so download
         // the same track from YouTube via a search query instead.
-        const args = ["-f", "bestaudio/best", "--no-playlist", "--no-part", "-o", outTemplate];
+        const args = ["-f", "bestaudio/best", "--no-playlist", "--no-part", "--no-warnings", "-o", outTemplate];
+        // SoundCloud works from this IP; YouTube direct URLs hit the bot-check
+        // ("Sign in to confirm you're not a bot"). A YouTube (or DRM-metadata)
+        // row therefore downloads the same title from SoundCloud instead, the
+        // same strategy modules/ytdlp-resolver.js uses for playback fallback.
         const drmOnly = /^(spotify|apple|apple_music|deezer|tidal|amazonmusic)$/i.test(task.sourceName || "");
-        if (drmOnly && task.title) {
+        const isYoutube = /(^|\.)youtube\.com|^youtu\.be/i.test(String(task.uri || ""));
+        if ((drmOnly || isYoutube) && task.title) {
             const q = [task.title, task.artist].filter(Boolean).join(" ");
-            args.push("ytsearch1:" + q);
+            args.push("scsearch1:" + q);
         } else {
             args.push(task.uri);
         }
