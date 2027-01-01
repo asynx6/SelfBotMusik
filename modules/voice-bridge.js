@@ -67,7 +67,12 @@ function installVoiceBridge(client) {
         buffers.delete(guildId);
 
         const state = buf.state;
-        const server = buf.server;
+        // The server packet can arrive BEFORE the connection registers its
+        // methods (e.g. reconnect races) — the buffer then misses it forever
+        // and the connection spins in "signalling". Fall back to the last
+        // cached credentials for this guild.
+        const server = buf.server || (latest.get(guildId) || {}).server;
+        if (!server) return;
 
         // ORDER IS THE WHOLE POINT: the session packet must be delivered first,
         // otherwise configureNetworking() never runs.
