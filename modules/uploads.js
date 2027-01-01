@@ -495,6 +495,13 @@ function createUploadHandler(deps = {}) {
             }
 
             if (hasFailed) return;
+            // An empty multipart body (no file part) is a client error, not a
+            // successful no-op: the dashboard would show nothing happened and
+            // the QA/API contract expects 400.
+            if (!processedTracks.length) {
+                sendJson(res, 400, { error: "Tidak ada file yang diunggah" });
+                return;
+            }
             sendJson(res, 200, { ok: true, tracks: processedTracks });
         });
 
