@@ -1099,9 +1099,16 @@ poru.on("trackStart", (player, track) => {
     stateMod.patch({ paused: false });
     syncStateFromPlayer();
     broadcastNow();
-    // After a direct-url fallback Poru's track object can arrive without info;
-    // the dashboard state already knows the title, so never log a bare "?".
-    console.log(`▶️  Now playing: ${track?.info?.title || stateMod.State.playing?.title || "Unknown"}`);
+    // After a direct-url fallback Poru's track object can arrive without info,
+    // and the http source names it "Unknown title" (the placeholder baked into
+    // the encoded track) — the dashboard state already knows the real title,
+    // so log that instead of a bare "Unknown".
+    const placeholder = /^unknown(\s+(title|artist))?$/i;
+    const liveTitle = String(track?.info?.title || "");
+    const title = (!liveTitle || placeholder.test(liveTitle.trim()))
+        ? (stateMod.State.playing?.title || "Unknown")
+        : liveTitle;
+    console.log(`▶️  Now playing: ${title}`);
 });
 poru.on("trackEnd", (player, track, data) => {
     if (player.guildId !== runtimeMod.Runtime.guildId) return;
