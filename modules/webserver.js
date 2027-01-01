@@ -639,6 +639,11 @@ function buildServer(ctx) {
             if (typeof num !== "number" || !Number.isFinite(num)) {
                 return res.status(400).json({ error: "volume harus berupa angka 0..100" });
             }
+            // Negative is a client bug, not "volume 0". >100 is capped instead:
+            // old clients still post 200 and the ceiling lives in setVolume().
+            if (num < 0) {
+                return res.status(400).json({ error: "volume harus berupa angka 0..100" });
+            }
             return res.json({ ok: true, ...(await pc.setVolume(num)) });
         } catch (e) { res.status(400).json({ error: e.message }); }
     });
