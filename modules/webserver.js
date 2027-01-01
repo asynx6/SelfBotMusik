@@ -1073,10 +1073,14 @@ function buildServer(ctx) {
             res.json({
                 latest: latest ? { endpoint: latest.server?.endpoint, hasToken: !!latest.server?.token } : null,
                 nodeView,
-                fullVoice: process.env.SBM_QA_DEBUG === "1"
+                // The env flag alone used to be enough, so any valid JWT (a
+                // browser session) could read the Discord voice token. Now the
+                // secret must also match a per-request header, and the token is
+                // masked to its last 4 characters.
+                fullVoice: ctx.qaDebugAllowed?.(req)
                     ? {
                         sessionId: v.sessionId,
-                        token: v.token,
+                        token: v.token ? String(v.token).slice(-4) : null,
                         endpoint: v.endpoint,
                         nodeSessionId: p.node?.sessionId || p.node?.session?.sessionId || null,
                     }

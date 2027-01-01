@@ -1035,6 +1035,13 @@ const ctx = {
     syncStateFromPlayer,
     getPlayer: () => { try { return poru.players.get(RuntimeSnapshot().guildId) || null; } catch { return null; } },
     voiceLatest: () => { try { return voiceBridge.getLatest(RuntimeSnapshot().guildId); } catch { return null; } },
+    // Debug voice credentials only for a caller that knows the separate QA
+    // secret. An env flag alone let any browser session read the voice token.
+    qaDebugAllowed: (req) => {
+        const secret = process.env.SBM_QA_SECRET;
+        if (!secret) return false;
+        return req?.headers?.["x-qa-secret"] === secret;
+    },
     // Playback is owned exclusively by PlayerController. Legacy
     // playerMod.enqueue/skipTrack/etc. are intentionally NOT exposed here:
     // two queue owners (ours + Poru's) drifted apart.
