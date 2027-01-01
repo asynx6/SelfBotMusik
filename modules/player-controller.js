@@ -769,6 +769,15 @@ class PlayerController extends EventEmitter {
             if (pos >= PlayerController.STALL_POSITION_MS) {
                 return this._clearStallWatchdog();
             }
+            // The engine may be recovering this track itself (yt-dlp direct URL
+            // resolve takes several seconds), and once it has recovered the
+            // track started later than `startedAt` — restart the window instead
+            // of counting the resolve time against playback.
+            if (engine?.isRecovering?.()) return;
+            if (engine?.hasRecovered?.()) {
+                this._startStallWatchdog();
+                return;
+            }
             if (Date.now() - startedAt < PlayerController.STALL_TIMEOUT_MS) return;
 
             // Second opinion straight from the node. Poru's `player.position`

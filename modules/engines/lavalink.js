@@ -2,6 +2,7 @@
 
 const { BaseEngine } = require("./base");
 const matching = require("../track-matching");
+const ytdlp = require("../ytdlp-resolver");
 
 /**
  * `poru.resolve` throws the useless
@@ -57,6 +58,13 @@ class LavalinkEngine extends BaseEngine {
 
         this._listenersWired = false;
         this._trackEnded = false;
+        // Row currently loaded, kept for the yt-dlp direct-URL fallback.
+        this._currentRow = null;
+        this._directFallbackTried = false;
+        this._directFallbackInFlight = false;
+        this._directFallbackRecovered = false;
+        this._recoveryAck = false;
+        this._fallbackGen = 0;
         this._activePlayer = null;
         this._onTrackEnd = null;
         this._onQueueEnd = null;
@@ -306,17 +314,45 @@ class LavalinkEngine extends BaseEngine {
             this._onTrackEnd = (p, track, data) => {
                 if (p?.guildId && p.guildId !== this.guildId) return;
                 const reason = data?.reason || track?.reason || "finished";
+                // loadFailed: the node could not actually play it (YouTube
+                // bot-check / SoundCloud HLS). One direct-URL retry via yt-dlp
+                // before the controller treats the song as dead. Lavalink sends
+                // trackError AND trackEnd(loadFailed) for the same failure, so
+                // both events must be swallowed while the retry is in flight —
+                // otherwise the second one advances the queue and kills the song.
+                if (reason === "loadFailed" && this._directFallbackTried) return;
+                if (reason === "loadFailed") {
+                    this._startDirectFallback(reason);
+                    return;
+                }
+                if (this._isRecoveryNoise()) return;
                 this._emitEnd(reason);
             };
 
             this._onQueueEnd = (p) => {
                 if (p?.guildId && p.guildId !== this.guildId) return;
+                // Poru sends queueEnd right after a failed trackEnd (and again
+                // when the retried track's own node-side failure lands). After a
+                // direct-URL retry for this track the queue is still owned by
+                // PlayerController — advancing here would start autoplay and
+                // replace the song we just recovered.
+                if (this._directFallbackTried && !this._trackEnded) return;
                 this._emitEnd("finished");
             };
 
             this._onTrackError = (p, track, data) => {
                 if (p?.guildId && p.guildId !== this.guildId) return;
                 const err = data?.exception || data || new Error("Lavalink track error");
+                const msg = String(err?.message || err);
+                // YouTube/SoundCloud load failures are node-side and permanent on
+                // this IP (bot-check / unparsable HLS). Retry the SAME song from a
+                // direct yt-dlp media URL before giving up.
+                if (/All clients failed|requires login|Did not detect any supported formats|Something broke when playing/i.test(msg)) {
+                    if (this._directFallbackTried) return;
+                    this._startDirectFallback(err instanceof Error ? err : new Error(String(msg)));
+                    return;
+                }
+                if (this._isRecoveryNoise()) return;
                 this.emit("error", err instanceof Error ? err : new Error(String(err?.message || err)));
             };
 
@@ -337,11 +373,27 @@ class LavalinkEngine extends BaseEngine {
 
             this._onPlayerTrackEnd = (track, data) => {
                 const reason = (data && data.reason) || (track && track.reason) || "finished";
+                // Same guard as the Poru-level listener: the node reports a
+                // load failure twice, and the second one must not advance the
+                // queue while the direct-URL retry is playing.
+                if (reason === "loadFailed" && this._directFallbackTried) return;
+                if (reason === "loadFailed") {
+                    this._startDirectFallback(reason);
+                    return;
+                }
+                if (this._isRecoveryNoise()) return;
                 this._emitEnd(reason);
             };
 
             this._onPlayerTrackError = (track, data) => {
                 const err = (data && data.exception) || data || track || new Error("Lavalink track error");
+                const msg = String(err?.message || err);
+                if (/All clients failed|requires login|Did not detect any supported formats|Something broke when playing/i.test(msg)) {
+                    if (this._directFallbackTried) return;
+                    this._startDirectFallback(err instanceof Error ? err : new Error(String(msg)));
+                    return;
+                }
+                if (this._isRecoveryNoise()) return;
                 this.emit("error", err instanceof Error ? err : new Error(String(err?.message || err)));
             };
 
@@ -406,6 +458,12 @@ class LavalinkEngine extends BaseEngine {
 
         this._setupListeners(player);
         this._trackEnded = false;
+        this._currentRow = trackRow;
+        this._directFallbackTried = false;
+        this._directFallbackInFlight = false;
+        this._directFallbackRecovered = false;
+        this._recoveryAck = false;
+        this._fallbackGen += 1;
         // Set by this call only; the controller uses it to cache the encoded
         // blob so the next play needs no network resolve at all.
         this.lastResolvedEncoded = null;
@@ -612,6 +670,110 @@ class LavalinkEngine extends BaseEngine {
                 await player.seekTo(startMs);
             }
         }
+    }
+
+    /** True while the yt-dlp direct-URL retry is running for this track. */
+    isRecovering() {
+        return this._directFallbackInFlight === true;
+    }
+
+    /**
+     * True once the direct-URL retry succeeded for the current track. Late
+     * failure events from the abandoned original are noise: acting on them
+     * re-loads the broken row and loops (position 0, "Now playing" twice).
+     */
+    _isRecoveryNoise() {
+        return this._directFallbackRecovered === true;
+    }
+
+    /**
+     * One-shot: true the first time it is asked after a successful retry, so
+     * the stall watchdog can restart its window exactly once. Repeat calls must
+     * not re-trigger, or the watchdog would reset itself forever.
+     */
+    hasRecovered() {
+        if (!this._directFallbackRecovered || this._recoveryAck) return false;
+        this._recoveryAck = true;
+        return true;
+    }
+
+    /**
+     * Start the direct-URL retry once per track. While it runs, further
+     * failure events for the same track are ignored — the controller must not
+     * advance the queue until the retry itself has failed.
+     */
+    _startDirectFallback(rootErr) {
+        if (this._directFallbackTried) return;
+        this._directFallbackTried = true;
+        this._directFallbackInFlight = true;
+        this._startedAt = Date.now();
+        const gen = this._fallbackGen;
+        const isErr = rootErr instanceof Error;
+        this._tryDirectFallback(gen)
+            .then(() => { if (gen === this._fallbackGen) this._directFallbackInFlight = false; })
+            .catch((e) => {
+                if (gen !== this._fallbackGen) return; // a newer play() took over
+                this._directFallbackInFlight = false;
+                console.warn(`[lavalink] direct-url fallback gagal: ${e.message}`);
+                if (isErr) this.emit("error", rootErr);
+                else this._emitEnd(rootErr || "loadFailed");
+            });
+    }
+
+    /**
+     * Retry the current song from a direct media URL produced by yt-dlp.
+     *
+     * Lavalink's YouTube source is login-blocked from this host and its
+     * SoundCloud source cannot parse SoundCloud's HLS formats, but a direct
+     * media URL (http source) streams fine — verified position advances.
+     */
+    async _tryDirectFallback(gen) {
+        const row = this._currentRow;
+        const player = this._getPlayer();
+        if (!row || !player?.node?.rest?.updatePlayer) return;
+        // Title-first: the dashboard row's title already names the song, and
+        // prepending the artist duplicates it ("Tulus TULUS - Monokrom …")
+        // which scsearch1 then matches to the wrong track.
+        const title = String(row.title || "").trim();
+        const query = (title && !/^unknown/i.test(title) ? title : "")
+            || [row.artist || row.author, row.title].filter(Boolean).join(" ").trim()
+            || "";
+        if (!query) throw new Error("Baris tidak punya judul untuk di-resolve");
+        const hit = await ytdlp.resolveAudioUrl(query);
+        if (!hit?.url) throw new Error(`yt-dlp tidak menemukan audio untuk "${query}"`);
+
+        let loaded = null;
+        try {
+            const res = await safeResolve(this.poru, { query: hit.url, requester: this.requester });
+            if (res?.loadType === "track" && res.tracks?.length) loaded = res.tracks[0];
+        } catch (e) {
+            console.warn(`[lavalink] direct url resolve gagal: ${e.message}`);
+        }
+        if (!loaded) throw new Error("Node tidak bisa memuat URL langsung dari yt-dlp");
+        // A skip / new play happened while yt-dlp was running: that track is
+        // gone. Pushing this one now would hijack the new song.
+        if (gen !== this._fallbackGen || this._currentRow !== row) return;
+
+        // The http source reports "Unknown title"/"Unknown artist"; keep the
+        // song name the user asked for in the dashboard.
+        try {
+            if (loaded.info) {
+                if (row.title) loaded.info.title = row.title;
+                if (row.artist || row.author) loaded.info.author = row.artist || row.author;
+            }
+        } catch { /* info may be frozen */ }
+
+        console.log(`[lavalink] direct-url fallback → "${row.title || hit.title}" (${hit.file})`);
+        player.position = 0;
+        player.isPlaying = true;
+        player.paused = false;
+        player.currentTrack = loaded;
+        await player.node.rest.updatePlayer({
+            guildId: this.guildId,
+            data: { track: { encoded: loaded.track }, paused: false },
+        });
+        this.lastResolvedEncoded = null;
+        this._directFallbackRecovered = true;
     }
 
     async pause() {
