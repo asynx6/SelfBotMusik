@@ -95,23 +95,53 @@ function findCached(stem) {
  * Resolve `query` (title/artist text or a URL) to an HTTP audio URL served by
  * this process: download once via yt-dlp, then hand the node the cache URL.
  */
+/**
+ * Search candidates, most specific first. SoundCloud search returns zero
+ * entries for long "LAGU POP TRENDING 2026" style titles, so fall back to the
+ * artist/title head of the string.
+ */
+function queryCandidates(q) {
+    const out = [q];
+    if (/^https?:\/\//i.test(q)) return out;
+    const head = q.split(/\s+(?:ll|\||\/)\s+|\s+\|\s+/i)[0];
+    const dash = head.split(/\s+-\s+/);
+    const tidy = (s) => String(s || "").replace(/[()\[\]]/g, " ").replace(/\s+/g, " ").trim();
+    if (dash.length > 2) out.push(tidy(dash.slice(0, 2).join(" ")));
+    if (dash.length > 1) out.push(tidy(dash[0] + " " + dash[1].split(/\s+/).slice(0, 2).join(" ")));
+    if (head.length < q.length) out.push(tidy(head));
+    return [...new Set(out.filter((s) => s && s.length >= 3))];
+}
+
 function resolveAudioUrl(query) {
     const q = String(query || "").trim();
     if (!q) return Promise.resolve(null);
-
-    const stem = crypto.createHash("sha1").update(q.toLowerCase()).digest("hex").slice(0, 20);
-    const cached = findCached(stem);
-    if (cached) {
+    const candidates = queryCandidates(q);
+    for (const c of candidates) {
+        const s = crypto.createHash("sha1").update(c.toLowerCase()).digest("hex").slice(0, 20);
+        const hit = findCached(s);
+        if (!hit) continue;
         // Touch so pruning treats a song that is still in use as fresh.
-        try { fs.utimesSync(cached.file, new Date(), new Date()); } catch { /* ignore */ }
+        try { fs.utimesSync(hit.file, new Date(), new Date()); } catch { /* ignore */ }
         return Promise.resolve({
-            url: `${baseUrl()}/api/audio/${encodeURIComponent(cached.name)}`,
+            url: `${baseUrl()}/api/audio/${encodeURIComponent(hit.name)}`,
             title: "",
             durationMs: 0,
-            file: cached.name,
+            file: hit.name,
             cached: true,
         });
     }
+    return downloadFirst(candidates);
+}
+
+function downloadFirst(candidates) {
+    return candidates.reduce(
+        (chain, c) => chain.then((hit) => hit || download(c)),
+        Promise.resolve(null),
+    );
+}
+
+function download(q) {
+    const stem = crypto.createHash("sha1").update(q.toLowerCase()).digest("hex").slice(0, 20);
 
     // SoundCloud search is what actually works from this IP; a direct URL is
     // passed through as-is.
