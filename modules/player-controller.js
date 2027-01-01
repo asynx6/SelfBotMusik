@@ -842,6 +842,28 @@ class PlayerController extends EventEmitter {
                 }
 
                 const curItem = this.queue[this.currentIndex];
+                // The end of the loaded file is not a stall. The library row's
+                // duration comes from YouTube metadata and can be far longer
+                // than the file the yt-dlp fallback downloaded (row 285: 1211 s
+                // vs a 214 s m4a), and the node often sends no trackEnd at EOF —
+                // so the watchdog fired at the last second and reloaded the
+                // same finished track forever. Advance instead.
+                const loadedMs = Number(engine?.getLoadedDurationMs?.()) || 0;
+                const posNow = Number.isFinite(live) && live > 0 ? live : Number(lastPos) || 0;
+                const frozenMs = Math.max(0, Math.round(posNow));
+                if (loadedMs > 0 && frozenMs >= loadedMs - 8000) {
+                    await this._runTransition(async () => {
+                        if (this._stopping || this.paused) return;
+                        if (this.currentEngine !== engine || gen !== this._stallGen) return;
+                        if (this.currentIndex < 0 || this.queue[this.currentIndex] !== curItem) return;
+                        this._clearStallWatchdog();
+                        console.log(`[player] akhir track "${curItem?.track?.title || "Unknown"}" (pos ${frozenMs}/${loadedMs} ms) — lanjut`);
+                        // Already inside _runTransition: next() would queue
+                        // behind this same transition and deadlock.
+                        await this._nextInternal();
+                    });
+                    return;
+                }
                 // Stall handling is a track transition too: a skip/stop/pause
                 // that happened while we were waiting for the node must win.
                 await this._runTransition(async () => {

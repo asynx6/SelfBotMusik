@@ -1064,3 +1064,36 @@ test("23e. the stall reload resumes from the frozen position instead of restarti
     controller.constructor.STALL_TIMEOUT_MS = 15000;
     await controller.destroy();
 });
+
+test("23f. frozen at the end of the loaded file advances the queue instead of reloading as a stall", async () => {
+    // A yt-dlp cached file can be much shorter than the library row's duration
+    // (row 285: 1211 s metadata vs a 214 s m4a). The node often sends no
+    // trackEnd at EOF, so the watchdog saw "frozen at 214980" and reloaded the
+    // same finished track forever. End-of-file must advance, not reload.
+    class AtEnd extends MockEngine {
+        constructor() { super("lavalink"); this.position = 214980; }
+        getPositionMs() { return this.position; }
+        getLivePositionMs() { return this.position; }
+        getLoadedDurationMs() { return 218618; }
+    }
+    const make = () => new AtEnd();
+    const controller = new PlayerController({
+        isLavalinkReady: () => true,
+        createLavalinkEngine: make,
+    });
+    controller.constructor.STALL_TIMEOUT_MS = 300;
+    controller.autoplayEnabled = false;
+
+    const q = [
+        { id: 201, title: "At End", uri: "https://yt.com/a" },
+        { id: 202, title: "Next Song", uri: "https://yt.com/b" },
+    ];
+    await controller.enqueue(q, "user");
+    for (let i = 0; i < 40 && controller.currentIndex < 1; i++) {
+        await new Promise((r) => setTimeout(r, 100));
+    }
+    assert.equal(controller.currentIndex, 1, "must advance to the next track at EOF, not reload");
+    assert.equal(controller.lastError, null, "EOF must not be recorded as a stall error");
+    controller.constructor.STALL_TIMEOUT_MS = 15000;
+    await controller.destroy();
+});

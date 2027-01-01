@@ -885,6 +885,19 @@ class LavalinkEngine extends BaseEngine {
     }
 
     /**
+     * Length the node reports for the track it actually has loaded.
+     *
+     * After the yt-dlp fallback this is the downloaded file's duration (e.g.
+     * 218618 ms), while the library row still says 1211000 ms. The watchdog
+     * uses this to tell "finished" from "stalled".
+     */
+    getLoadedDurationMs() {
+        const player = this._getPlayer();
+        const len = Number(player?.currentTrack?.info?.length) || 0;
+        return len > 0 ? len : 0;
+    }
+
+    /**
      * Authoritative position straight from the node.
      *
      * `getPositionMs()` returns Poru's cached `player.position`, which is only

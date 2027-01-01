@@ -32,6 +32,18 @@ class BaseEngine extends EventEmitter {
         throw new Error(`getPositionMs() not implemented on ${this.constructor.name}`);
     }
 
+    /**
+     * Real length of the media now loaded, in ms, or 0 when unknown.
+     *
+     * The library row's duration_ms comes from YouTube metadata and can be
+     * wildly wrong for a file the yt-dlp fallback downloaded (row 285 says
+     * 1211 s, the cached m4a is 214 s). The stall watchdog needs the real
+     * number: frozen at the end of the file is a finished track, not a stall.
+     */
+    getLoadedDurationMs() {
+        return 0;
+    }
+
     async destroy() {
         throw new Error(`destroy() not implemented on ${this.constructor.name}`);
     }
