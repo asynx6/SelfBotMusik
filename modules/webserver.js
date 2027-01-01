@@ -1114,21 +1114,22 @@ function buildServer(ctx) {
             let list = Array.isArray(body) ? body : (Array.isArray(body.nodes) ? body.nodes : null);
             if (!list) return res.status(400).json({ error: "nodes harus berupa array" });
             // Password yang tidak dikirim (undefined/"") = pakai yang tersimpan
-            // untuk host yang sama, supaya UI tidak perlu menampilkan secret.
-            const prev = cfg.loadNodes();
+            // untuk host:port yang sama, supaya UI tidak perlu menampilkan secret.
+            // Never borrow another node's password (see config.resolveNodePasswords).
             const prevMain = ctx.RuntimeSnapshot();
-            list = list.map((n, i) => {
-                const isFirst = i === 0;
-                const old = prev.find((p) => p.host === String(n.host || "").trim())
-                    || (isFirst && prevMain.lavaHost ? { password: prevMain.lavaPass } : null);
-                return {
-                    name: String(n.name || (isFirst ? "main" : `cadangan-${i}`)),
-                    host: String(n.host || "").trim(),
-                    port: Number(n.port) || 443,
-                    password: (n.password === undefined || n.password === "" ) && old ? old.password : String(n.password || ""),
-                    secure: n.secure !== false,
-                };
-            }).filter((n) => n.host);
+            const resolved = cfg.resolveNodePasswords(list, cfg.loadNodes(), prevMain);
+            list = resolved.nodes;
+            const missing = resolved.missing;
+            // Refuse to save a node with no password instead of storing "" —
+            // an empty password silently 401s at connect time and the bot then
+            // fails over to a public node (position stuck 0).
+            if (missing.length) {
+                return res.status(400).json({
+                    error: `password wajib diisi untuk node baru: ${missing.join(", ")}`,
+                    code: "NODE_PASSWORD_REQUIRED",
+                    hosts: missing,
+                });
+            }
             // Node pertama = utama → tulis ke key utama juga supaya jalur
             // playback/failover yang lama ikut membaca node yang dipilih UI.
             if (list[0]) {

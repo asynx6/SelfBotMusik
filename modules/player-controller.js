@@ -339,7 +339,17 @@ class PlayerController extends EventEmitter {
             // loaded another one (skip, play-now, jump). Advancing the queue
             // again here double-advances: press skip once and the next track is
             // skipped too, which cascades through the whole queue.
-            if (reason === "replaced" || reason === "cleanup") return;
+            if (reason === "replaced" || reason === "cleanup") {
+                // A failover/replace after a long pause left paused=true on the
+                // NEW track, so resume answered "paused" while audio was
+                // supposed to run. A replace always starts a fresh track.
+                if (this.paused) {
+                    this.paused = false;
+                    this._pausedAtMs = null;
+                    this._emitState();
+                }
+                return;
+            }
 
             // A manual skip is already handling the advance; a natural end in
             // the same window must not advance a second time.

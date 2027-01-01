@@ -80,6 +80,39 @@ function allNodes(rt) {
     return list;
 }
 
+// Resolve the password of every node in an incoming list. A saved password
+// belongs to exactly one host:port; when the client omits it (the dashboard only
+// ever knows hasPassword) reuse the saved one for that host:port, or — for the
+// configured main node — the runtime password. Never borrow a neighbour's secret:
+// the old main-only fallback did, so re-adding a node without a password stored
+// the public node's password and the local node answered 401.
+function resolveNodePasswords(list, prev = [], prevMain = {}) {
+    const prevMainMatch = prevMain.lavaHost
+        ? [{
+            host: String(prevMain.lavaHost).trim(),
+            port: Number(prevMain.lavaPort) || 443,
+            password: String(prevMain.lavaPass ?? ""),
+        }]
+        : [];
+    const pool = [...(Array.isArray(prev) ? prev : []), ...prevMainMatch];
+    const missing = [];
+    const nodes = (Array.isArray(list) ? list : []).map((n, i) => {
+        const host = String(n.host || "").trim();
+        const port = Number(n.port) || 443;
+        const wantsSaved = n.password === undefined || n.password === "";
+        const old = wantsSaved ? pool.find((p) => p.host === host && Number(p.port) === port) : null;
+        if (wantsSaved && !old) missing.push(`${host}:${port}`);
+        return {
+            name: String(n.name || (i === 0 ? "main" : `cadangan-${i}`)),
+            host,
+            port,
+            password: wantsSaved ? (old?.password ?? "") : String(n.password || ""),
+            secure: n.secure !== false,
+        };
+    }).filter((n) => n.host);
+    return { nodes, missing };
+}
+
 function loadRuntime() {
     const all = db.getAllSettings();
     return {
@@ -181,4 +214,5 @@ module.exports = {
     loadNodes,
     saveNodes,
     allNodes,
+    resolveNodePasswords,
 };

@@ -145,16 +145,26 @@ function waitForReady(poru, nodeName = "main", timeoutMs = 9000) {
 // hardcoded FALLBACK_NODES stays as a last-resort default when the user has
 // not configured any.
 function nodeCandidates(rt) {
-    const list = [{ name: "main", host: rt.lavaHost, port: rt.lavaPort, password: rt.lavaPass, secure: rt.lavaSecure }];
+    const configured = { name: "main", host: rt.lavaHost, port: rt.lavaPort, password: rt.lavaPass, secure: rt.lavaSecure };
     let saved = [];
     try { saved = require("./config").loadNodes(); } catch { /* config not wired */ }
     // The hardcoded public nodes are opt-in: failing over to a node the
     // operator never listed silently moved the dashboard onto lavalink.naig.me.
     const extra = process.env.SBM_ALLOW_FALLBACK_NODES === "1" ? FALLBACK_NODES : [];
+    const list = [configured];
     for (const f of [...saved, ...extra]) {
         if (!list.some((n) => n.host === f.host && n.port === f.port)) list.push(f);
     }
-    return list;
+    // The configured node is always honoured, but an AUTOMATIC failover to a
+    // public node is worse than no node: those nodes (DAVE) accept the track
+    // and never send audio, so the dashboard shows "Now playing" with position
+    // stuck 0 and no error. The PUT guard only covered manual switches; this is
+    // the same rule for failover. Public nodes stay usable for search.
+    // ponytail: only loopback counts as local (a LAN Lavalink is excluded);
+    // widen via SBM_ALLOW_REMOTE_PLAYBACK=1.
+    if (process.env.SBM_ALLOW_REMOTE_PLAYBACK === "1" || list.length < 2) return list;
+    const isLocal = (n) => /^(127\.0\.0\.1|localhost|::1)$/.test(String(n.host || "").trim().toLowerCase());
+    return [list[0], ...list.slice(1).filter(isLocal)];
 }
 
 /**
