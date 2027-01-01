@@ -63,7 +63,7 @@ class LavalinkEngine extends BaseEngine {
         this._directFallbackTried = false;
         this._directFallbackInFlight = false;
         this._directFallbackRecovered = false;
-        this._recoveryAck = false;
+        this._recoveredAt = 0;
         this._fallbackGen = 0;
         this._activePlayer = null;
         this._onTrackEnd = null;
@@ -462,7 +462,7 @@ class LavalinkEngine extends BaseEngine {
         this._directFallbackTried = false;
         this._directFallbackInFlight = false;
         this._directFallbackRecovered = false;
-        this._recoveryAck = false;
+        this._recoveredAt = 0;
         this._fallbackGen += 1;
         // Set by this call only; the controller uses it to cache the encoded
         // blob so the next play needs no network resolve at all.
@@ -691,10 +691,9 @@ class LavalinkEngine extends BaseEngine {
      * the stall watchdog can restart its window exactly once. Repeat calls must
      * not re-trigger, or the watchdog would reset itself forever.
      */
-    hasRecovered() {
-        if (!this._directFallbackRecovered || this._recoveryAck) return false;
-        this._recoveryAck = true;
-        return true;
+    /** ms timestamp when the current track was recovered via a direct URL (0 = never). */
+    recoveredAtMs() {
+        return this._directFallbackRecovered ? (this._recoveredAt || 0) : 0;
     }
 
     /**
@@ -774,6 +773,7 @@ class LavalinkEngine extends BaseEngine {
         });
         this.lastResolvedEncoded = null;
         this._directFallbackRecovered = true;
+        this._recoveredAt = Date.now();
     }
 
     async pause() {

@@ -774,11 +774,10 @@ class PlayerController extends EventEmitter {
             // track started later than `startedAt` — restart the window instead
             // of counting the resolve time against playback.
             if (engine?.isRecovering?.()) return;
-            if (engine?.hasRecovered?.()) {
-                this._startStallWatchdog();
-                return;
-            }
-            if (Date.now() - startedAt < PlayerController.STALL_TIMEOUT_MS) return;
+            // Count from the moment the engine recovered the track, not from
+            // when play() was called: the yt-dlp resolve is not playback time.
+            const since = Math.max(startedAt, Number(engine?.recoveredAtMs?.()) || 0);
+            if (Date.now() - since < PlayerController.STALL_TIMEOUT_MS) return;
 
             // Second opinion straight from the node. Poru's `player.position`
             // is only as fresh as the last playerUpdate it received, and on a
