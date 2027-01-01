@@ -129,6 +129,20 @@ class PlayerController extends EventEmitter {
         this._autoplayRetries = 0;
         // Guards against two track-switch triggers running at once (see _wireEngineListeners).
         this._switching = false;
+        // Polls the node for a fresh position (~2 s) so the dashboard advances
+        // smoothly instead of jumping in 5 s Poru-update steps (F5).
+        this._livePosTimer = setInterval(() => {
+            if (this.paused || !this.currentEngine || !this._livePosTimer) return;
+            void Promise.resolve(this.currentEngine.getLivePositionMs?.())
+                .then((v) => {
+                    if (!this.paused && Number.isFinite(v) && v > 0) {
+                        this.currentEngine.lastKnownPositionMs = v;
+                        this._emitState();
+                    }
+                })
+                .catch(() => {});
+        }, 2000);
+        if (this._livePosTimer.unref) this._livePosTimer.unref();
         // Serializes engine handoffs (see _activateEngine).
         this._engineChain = null;
         // Serializes track transitions (skip/next/jump/playNow/stop/stall):
@@ -1275,6 +1289,10 @@ class PlayerController extends EventEmitter {
     }
 
     async destroy() {
+        if (this._livePosTimer) {
+            clearInterval(this._livePosTimer);
+            this._livePosTimer = null;
+        }
         await this.stop();
         if (this.currentEngine && typeof this.currentEngine.destroy === "function") {
             try { await this.currentEngine.destroy(); } catch {}

@@ -469,6 +469,7 @@ class LavalinkEngine extends BaseEngine {
         this._directFallbackRecovered = false;
         this._recoveredAt = 0;
         this._pendingStartMs = Math.max(0, Number(startMs) || 0);
+        this.lastKnownPositionMs = this._pendingStartMs;
         this._fallbackGen += 1;
         // Set by this call only; the controller uses it to cache the encoded
         // blob so the next play needs no network resolve at all.
@@ -881,7 +882,11 @@ class LavalinkEngine extends BaseEngine {
     getPositionMs() {
         const player = this._getPlayer();
         if (!player) return 0;
-        return typeof player.position === "number" ? player.position : 0;
+        // The live-position poller refreshes this between Poru's ~5 s
+        // playerUpdate frames so the dashboard advances smoothly.
+        const polled = Number(this.lastKnownPositionMs) || 0;
+        const cached = typeof player.position === "number" ? player.position : 0;
+        return Math.max(polled, cached);
     }
 
     /**
