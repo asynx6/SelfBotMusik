@@ -610,10 +610,13 @@ function buildServer(ctx) {
         catch (e) { res.status(400).json({ error: e.message }); }
     });
 
-    app.post("/api/pause", async (_req, res) => {
+    // Idempotent: a double-click or a network retry must not resume.
+    // Callers use /api/resume to unpause.
+    app.post("/api/pause", async (req, res) => {
         try {
             if (!pc) return res.status(503).json({ error: "Player controller not available" });
-            return res.json({ ok: true, ...(await pc.togglePause()) });
+            if (pc.paused) return res.json({ ok: true, paused: true, noop: true });
+            return res.json({ ok: true, ...(await pc.pause()) });
         } catch (e) { res.status(400).json({ error: e.message }); }
     });
 

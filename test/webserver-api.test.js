@@ -603,3 +603,20 @@ test("GET /healthz is unauthenticated and reports liveness fields", async () => 
     assert.equal(typeof body.voiceConnected, "boolean");
     assert.equal(typeof body.connected, "boolean");
 });
+test("POST /api/pause is idempotent (double-click never resumes)", async () => {
+    const t1 = library.findBySourceKey("youtube:vid1");
+    const fileName = `${t1.id}.mp3`;
+    fs.writeFileSync(path.join(library.getLibraryDir(), fileName), "dummy3");
+    library.attachFile(t1.id, { filePath: fileName, fileSize: 6, format: "mp3", sha256: "hash-t1c" });
+
+    await request("POST", "/api/queue/add", { trackIds: [t1.id] });
+    const p1 = await request("POST", "/api/pause");
+    assert.equal(p1.json.paused, true);
+    const p2 = await request("POST", "/api/pause");
+    assert.equal(p2.status, 200);
+    assert.equal(p2.json.paused, true, "a second pause must not resume");
+    assert.equal(controller.paused, true);
+
+    await request("POST", "/api/resume");
+    await request("POST", "/api/stop");
+});
