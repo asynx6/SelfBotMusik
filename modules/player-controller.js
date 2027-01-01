@@ -802,6 +802,19 @@ class PlayerController extends EventEmitter {
      */
     static STALL_TIMEOUT_MS = 15000;
     static STALL_POSITION_MS = 500;
+    /**
+     * Shorter window for a track that NEVER reached a real position.
+     *
+     * A track that started and then froze may still be buffering — 15 s
+     * protects it from a false reload. But a track stuck at 0 ms from the
+     * very first tick is not buffering: the node accepted it and ships no
+     * frames (local-node voice race / dead stream). Waiting the full 15 s
+     * here is what made the FIRST play after a restart silent for ~15 s
+     * before the LocalEngine fallback kicked in (QA F1: TTFP 15-21 s on
+     * every node). A never-started track gets 6 s, so recovery begins at
+     * ~6 s instead of ~15 s while started tracks keep their 15 s window.
+     */
+    static STALL_FIRST_START_MS = 6000;
 
     _startStallWatchdog() {
         this._clearStallWatchdog();
@@ -848,7 +861,15 @@ class PlayerController extends EventEmitter {
             // that stops moving for STALL_TIMEOUT_MS is a stall.
             if (lastPos === null) lastPos = pos;
             else if (pos > lastPos + 100) { lastPos = pos; lastProgressAt = Date.now(); }
-            if (Date.now() - lastProgressAt < PlayerController.STALL_TIMEOUT_MS) return;
+            // A track that has never moved at all uses the shorter window:
+            // "position is still 0" is not buffering, it is silence (see
+            // STALL_FIRST_START_MS above). QA F1: first play after a restart
+            // stayed silent ~15 s with the full window on every node.
+            const windowMs = (pos <= PlayerController.STALL_POSITION_MS
+                && lastProgressAt === startedAt)
+                ? PlayerController.STALL_FIRST_START_MS
+                : PlayerController.STALL_TIMEOUT_MS;
+            if (Date.now() - lastProgressAt < windowMs) return;
 
             // Second opinion straight from the node. Poru's `player.position`
             // is only as fresh as the last playerUpdate it received, and on a
@@ -984,6 +1005,7 @@ class PlayerController extends EventEmitter {
             this.queue = [];
             this.paused = false;
             this._pausedAtMs = null;
+            this._pauseRequested = false;
             this._stopping = false;
             this._emitState();
         }
@@ -1029,7 +1051,13 @@ class PlayerController extends EventEmitter {
         // with no play transition queued: _pauseInternal runs immediately and
         // the later playCurrent() would overwrite paused with false. Set
         // _pauseRequested BEFORE queueing so playCurrent honours it.
-        this._pauseRequested = true;
+        //
+        // ONLY while a transition is in flight. Setting it on an ordinary pause
+        // (track already playing) left the flag true forever: the NEXT play
+        // consumed it and instantly paused itself, so every song after a pause
+        // sat at position 0 with no error — the "kadang mati, posisi mentok 0"
+        // stall chain the harness kept reporting.
+        if (this._busy) this._pauseRequested = true;
         return this._runTransition(() => this._pauseInternal());
     }
 
@@ -1060,6 +1088,8 @@ class PlayerController extends EventEmitter {
         if (this.currentEngine && typeof this.currentEngine.resume === "function") {
             await this.currentEngine.resume();
         }
+        // An explicit resume cancels any pending "pause when the play lands".
+        this._pauseRequested = false;
         this.paused = false;
         this._pausedAtMs = null;
         this._emitState();

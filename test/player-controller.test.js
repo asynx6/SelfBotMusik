@@ -796,8 +796,9 @@ test("22. a track that never advances position is reported as stalled, not playi
         isLavalinkReady: () => true,
         createLavalinkEngine: () => engine,
     });
-    // Keep the test fast: the default 7s window is for real network stalls.
+    // Keep the test fast: the default windows are for real network stalls.
     controller.constructor.STALL_TIMEOUT_MS = 300;
+    controller.constructor.STALL_FIRST_START_MS = 300;
 
     await controller.enqueue([{ id: 94, title: "Silent Song", uri: "https://yt.com/y" }], "user");
 
@@ -1037,6 +1038,38 @@ test("pause during a slow play resolve survives playCurrent (pause wins)", async
     assert.equal(paused.paused, true, "pause must stick after a slow resolve");
     assert.equal(controller.paused, true);
     assert.equal(engine.paused, true, "engine must be left paused");
+});
+
+test("a normal pause does not make the NEXT play pause itself", async () => {
+    // QA F1: pause() always set _pauseRequested=true. After an ordinary pause
+    // the flag stayed set, so the next playCurrent() consumed it and paused the
+    // new track instantly — position stuck at 0, no error, stall chain.
+    class MockEngine {
+        constructor(type) { this.type = type; this.paused = false; }
+        async play() { this.paused = false; }
+        async pause() { this.paused = true; }
+        async resume() { this.paused = false; }
+        async stop() {}
+        async destroy() {}
+        getPositionMs() { return 5000; }
+    }
+    const engine = new MockEngine("lavalink");
+    const controller = new PlayerController({
+        isLavalinkReady: () => true,
+        createLavalinkEngine: () => engine,
+    });
+
+    await controller.enqueue([{ title: "One", uri: "https://yt.com/1" }], "user");
+    assert.equal(controller.paused, false);
+    await controller.pause();
+    assert.equal(controller.paused, true);
+    await controller.resume();
+    assert.equal(controller.paused, false);
+
+    // A brand-new song after the pause/resume cycle must actually play.
+    await controller.playNow([{ title: "Two", uri: "https://yt.com/2" }], "user");
+    assert.equal(controller.paused, false, "new track must not auto-pause");
+    assert.equal(engine.paused, false, "engine must not be paused by a stale flag");
 });
 
 test("23e. the stall reload resumes from the frozen position instead of restarting at 0", async () => {
