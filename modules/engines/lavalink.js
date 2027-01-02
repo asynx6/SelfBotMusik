@@ -992,6 +992,7 @@ class LavalinkEngine extends BaseEngine {
     }
 
     async stop() {
+        this.cancelPending();
         const player = this._getPlayer();
         if (!player) return;
         if (typeof player.stop === "function") {
@@ -999,6 +1000,19 @@ class LavalinkEngine extends BaseEngine {
         } else if (typeof player.skip === "function") {
             await player.skip();
         }
+    }
+
+    /**
+     * Invalidate any yt-dlp fallback still resolving for the current track.
+     * Without this a stop() that lands while the fallback awaits yt-dlp lets
+     * the stale resolve call updatePlayer afterwards and restart playback on
+     * a player the user already stopped (QA: stop 200, playing back at t=10 s).
+     */
+    cancelPending() {
+        this._fallbackGen += 1;
+        this._currentRow = null;
+        this._directFallbackInFlight = false;
+        this._directFallbackTried = false;
     }
 
     async setVolume(volume) {
