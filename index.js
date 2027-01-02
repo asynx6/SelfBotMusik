@@ -20,6 +20,13 @@ const WEB_PORT = Number(process.env.WEB_PORT || 3434);
 // Process-level safety nets. Lavalink / Poru sometimes throws inside
 // timers or async microtasks. We log and keep running instead of dying.
 process.on("uncaughtException", (err) => {
+    // discord.js-selfbot-v13 does not know Discord's v2 component types and
+    // throws INVALID_TYPE from the gateway handler on every such message.
+    // Log one line instead of a stack — it is library noise, not a bit of ours.
+    if (err?.name === "TypeError" && /MessageComponentType/.test(String(err?.message || ""))) {
+        console.warn("⚠️  komponen Discord v2 tak dikenal (discord.js-selfbot-v13) — diabaikan");
+        return;
+    }
     console.error("⚠️  uncaughtException:", err?.stack || err?.message || err);
 });
 process.on("unhandledRejection", (reason) => {
