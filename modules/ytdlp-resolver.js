@@ -131,6 +131,12 @@ function queryCandidates(q) {
     if (dash.length > 2) out.push(tidy(dash.slice(0, 2).join(" ")));
     if (dash.length > 1) out.push(tidy(dash[0] + " " + dash[1].split(/\s+/).slice(0, 2).join(" ")));
     if (head.length < q.length) out.push(tidy(head));
+    // scsearch1 answers nothing for long "TITLE - ARTIST feat X [ LIVE … )"
+    // strings, so keep the bare title and, for title-only rows, the first few
+    // words as last-resort queries.
+    if (dash.length > 1 && tidy(dash[0]).split(/\s+/).length >= 2) out.push(tidy(dash[0]));
+    const words = tidy(head).split(/\s+/).filter(Boolean);
+    if (words.length > 3) out.push(words.slice(0, 3).join(" "));
     return [...new Set(out.filter((s) => s && s.length >= 3))];
 }
 
