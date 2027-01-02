@@ -38,6 +38,31 @@ class LavalinkEngine extends BaseEngine {
      * such a node go straight to yt-dlp: no TrackException round-trip.
      */
     static YOUTUBE_BLOCKED_NODES = new Set();
+    static _blockedLoaded = false;
+
+    /** Reload the persisted blocked-node list once per process (restart). */
+    static _loadBlockedNodes() {
+        if (LavalinkEngine._blockedLoaded) return;
+        LavalinkEngine._blockedLoaded = true;
+        try {
+            const db = require("../database");
+            const raw = db.getSetting("yt_blocked_nodes", "");
+            for (const k of String(raw || "").split("\n")) {
+                if (k.trim()) LavalinkEngine.YOUTUBE_BLOCKED_NODES.add(k.trim());
+            }
+        } catch { /* settings are best-effort */ }
+    }
+
+    /** Remember a node whose YouTube source is login-blocked, across restarts. */
+    static markYoutubeBlocked(key) {
+        if (LavalinkEngine.YOUTUBE_BLOCKED_NODES.has(key)) return;
+        LavalinkEngine.YOUTUBE_BLOCKED_NODES.add(key);
+        console.log(`[lavalink] node youtube login-blocked → ${key} (YouTube lewat yt-dlp)`);
+        try {
+            const db = require("../database");
+            db.setSetting("yt_blocked_nodes", [...LavalinkEngine.YOUTUBE_BLOCKED_NODES].join("\n"));
+        } catch { /* best-effort */ }
+    }
 
     /**
      * Sources whose tracks are metadata only on a node without mirroring
@@ -363,9 +388,12 @@ class LavalinkEngine extends BaseEngine {
                 if (/All clients failed|requires login|Did not detect any supported formats|Something broke when playing/i.test(msg)) {
                     // The Poru event message is only "(yts.version: …) All clients
                     // failed to load the item." — "requires login" sits in the cause.
-                    // Either one means this node's youtube source is blocked.
-                    if (/requires login|All clients failed/i.test(msg) && this._isYoutubeRow(this._currentRow)) {
-                        LavalinkEngine.YOUTUBE_BLOCKED_NODES.add(this._nodeKey());
+                    // Either one means this node's youtube source is blocked —
+                    // also when the row is a metadata row (Spotify) whose
+                    // cached mapping points at YouTube: the failing client is
+                    // this node's youtube-source either way.
+                    if (/requires login|All clients failed/i.test(msg)) {
+                        LavalinkEngine.markYoutubeBlocked(this._nodeKey());
                     }
                     if (this._directFallbackTried) return;
                     this._startDirectFallback(err instanceof Error ? err : new Error(String(msg)));
@@ -410,9 +438,12 @@ class LavalinkEngine extends BaseEngine {
                 if (/All clients failed|requires login|Did not detect any supported formats|Something broke when playing/i.test(msg)) {
                     // The Poru event message is only "(yts.version: …) All clients
                     // failed to load the item." — "requires login" sits in the cause.
-                    // Either one means this node's youtube source is blocked.
-                    if (/requires login|All clients failed/i.test(msg) && this._isYoutubeRow(this._currentRow)) {
-                        LavalinkEngine.YOUTUBE_BLOCKED_NODES.add(this._nodeKey());
+                    // Either one means this node's youtube source is blocked —
+                    // also when the row is a metadata row (Spotify) whose
+                    // cached mapping points at YouTube: the failing client is
+                    // this node's youtube-source either way.
+                    if (/requires login|All clients failed/i.test(msg)) {
+                        LavalinkEngine.markYoutubeBlocked(this._nodeKey());
                     }
                     if (this._directFallbackTried) return;
                     this._startDirectFallback(err instanceof Error ? err : new Error(String(msg)));
@@ -503,10 +534,22 @@ class LavalinkEngine extends BaseEngine {
         // before touching the network. Replays of the same row therefore play
         // the exact same song even if the node's search ranking changes.
         let mappedTrack = null;
+        // The cached mapping points at YouTube; on a login-blocked node that
+        // blob can never load — treat the cache as unusable and go to yt-dlp
+        // before the node throws TrackException.
+        let mappedYoutubeBlocked = false;
         if (metadataRow && trackRow?.id && typeof this.library?.getMapping === "function") {
             try {
                 const mapping = this.library.getMapping(trackRow.id);
                 mappedTrack = mapping ? this._mappingToTrack(mapping) : null;
+                if (mappedTrack && this._isYoutubeBlockedNode()
+                    && /youtube/i.test(String(mapping.source || mapping.uri || ""))) {
+                    console.log(
+                        `[lavalink] mapping cache dilewati (node youtube login-blocked): "${mapping.title}"`
+                    );
+                    mappedYoutubeBlocked = true;
+                    mappedTrack = null;
+                }
                 if (mappedTrack) {
                     console.log(
                         `[lavalink] mapping cache: "${originalFromRow.title}" → "${mapping.title}" `
@@ -523,7 +566,7 @@ class LavalinkEngine extends BaseEngine {
         // "This video requires login"): skip the resolve that is guaranteed to
         // throw and go straight to yt-dlp. Saves the TrackException + reload
         // round-trip on every single song.
-        if (!track && this._isDirectPrimaryRow(trackRow)) {
+        if (!track && (this._isDirectPrimaryRow(trackRow) || mappedYoutubeBlocked)) {
             try {
                 await this._tryDirectFallback(this._fallbackGen, { verify: false });
                 if (this._directFallbackRecovered) {
@@ -746,6 +789,7 @@ class LavalinkEngine extends BaseEngine {
     }
 
     _isYoutubeBlockedNode() {
+        LavalinkEngine._loadBlockedNodes();
         return LavalinkEngine.YOUTUBE_BLOCKED_NODES.has(this._nodeKey());
     }
 
