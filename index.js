@@ -693,9 +693,12 @@ async function joinVC(guildId, channelId, { lavalinkUp } = {}) {
                 && player.node?.rest?.updatePlayer) {
                 const voice = {
                     token: cachedVoice.server.token,
-                    // Discord's endpoint carries a trailing /<channelId> path —
-                    // Lavalink must dial host:port only (see patch-poru.js #7).
-                    endpoint: String(cachedVoice.server.endpoint || "").replace(/\/.*$/, ""),
+                    // Discord's endpoint is `host:port/<channelId>`; the voice
+                    // gateway answers 404 on `/` and upgrades only on
+                    // `/<channelId>/` (same rule as patch-poru.js #7). Stripping
+                    // the path here made Lavalink dial host:port/ → no frames →
+                    // position frozen at 0 (stall after an engine handoff).
+                    endpoint: String(cachedVoice.server.endpoint || ""),
                     sessionId: cachedVoice.state.session_id,
                     channelId: channelId,
                 };
