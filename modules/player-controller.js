@@ -1066,25 +1066,29 @@ class PlayerController extends EventEmitter {
     }
 
     async _pauseInternal() {
+        // Capture the position BEFORE the pause command: the node keeps
+        // advancing until it processes `paused:true`, and asking afterwards
+        // (the old code) recorded a position up to a second late — which then
+        // showed as "position advanced while paused".
+        let before = null;
+        try {
+            const live = await this.currentEngine?.getLivePositionMs?.();
+            before = Number.isFinite(live) ? live : (this.currentEngine?.getPositionMs?.() ?? null);
+        } catch {
+            before = this.currentEngine?.getPositionMs?.() ?? null;
+        }
         if (this.currentEngine && typeof this.currentEngine.pause === "function") {
             await this.currentEngine.pause();
         }
         this.paused = true;
-        // The node's position cache (Poru playerUpdateInterval ~5 s) keeps
-        // reporting the pre-pause position for a few seconds, so the dashboard
-        // showed the track "still advancing" while paused. Ask the node once
-        // and freeze the reported position there.
-        try {
-            const live = await this.currentEngine?.getLivePositionMs?.();
-            this._pausedAtMs = Number.isFinite(live) ? live : (this.currentEngine?.getPositionMs?.() ?? null);
-        } catch {
-            this._pausedAtMs = this.currentEngine?.getPositionMs?.() ?? null;
-        }
+        this._pausedAtMs = Number.isFinite(before) ? before : (this.currentEngine?.getPositionMs?.() ?? null);
+        console.log(`[player] paused at ${this._pausedAtMs ?? "?"} ms`);
         this._emitState();
         return { paused: this.paused };
     }
 
     async _resumeInternal() {
+        const from = this._pausedAtMs;
         if (this.currentEngine && typeof this.currentEngine.resume === "function") {
             await this.currentEngine.resume();
         }
@@ -1092,6 +1096,7 @@ class PlayerController extends EventEmitter {
         this._pauseRequested = false;
         this.paused = false;
         this._pausedAtMs = null;
+        console.log(`[player] resumed from ${from ?? "?"} ms`);
         this._emitState();
         return { paused: this.paused };
     }
