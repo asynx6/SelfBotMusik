@@ -32,6 +32,14 @@ async function safeResolve(poru, payload) {
 
 class LavalinkEngine extends BaseEngine {
     /**
+     * Node identities whose youtube-source answered "This video requires
+     * login" for every client. Process-wide (an engine object is recreated on
+     * every reconnect) so the skip survives a voice reconnect. YouTube rows on
+     * such a node go straight to yt-dlp: no TrackException round-trip.
+     */
+    static YOUTUBE_BLOCKED_NODES = new Set();
+
+    /**
      * Sources whose tracks are metadata only on a node without mirroring
      * configured: lavasrc hands back a valid `encoded` string, Lavalink accepts
      * updatePlayer, then never sends one audio frame. Verified against the
@@ -353,6 +361,12 @@ class LavalinkEngine extends BaseEngine {
                 // this IP (bot-check / unparsable HLS). Retry the SAME song from a
                 // direct yt-dlp media URL before giving up.
                 if (/All clients failed|requires login|Did not detect any supported formats|Something broke when playing/i.test(msg)) {
+                    // The Poru event message is only "(yts.version: …) All clients
+                    // failed to load the item." — "requires login" sits in the cause.
+                    // Either one means this node's youtube source is blocked.
+                    if (/requires login|All clients failed/i.test(msg) && this._isYoutubeRow(this._currentRow)) {
+                        LavalinkEngine.YOUTUBE_BLOCKED_NODES.add(this._nodeKey());
+                    }
                     if (this._directFallbackTried) return;
                     this._startDirectFallback(err instanceof Error ? err : new Error(String(msg)));
                     return;
@@ -394,6 +408,12 @@ class LavalinkEngine extends BaseEngine {
                 const err = (data && data.exception) || data || track || new Error("Lavalink track error");
                 const msg = String(err?.message || err);
                 if (/All clients failed|requires login|Did not detect any supported formats|Something broke when playing/i.test(msg)) {
+                    // The Poru event message is only "(yts.version: …) All clients
+                    // failed to load the item." — "requires login" sits in the cause.
+                    // Either one means this node's youtube source is blocked.
+                    if (/requires login|All clients failed/i.test(msg) && this._isYoutubeRow(this._currentRow)) {
+                        LavalinkEngine.YOUTUBE_BLOCKED_NODES.add(this._nodeKey());
+                    }
                     if (this._directFallbackTried) return;
                     this._startDirectFallback(err instanceof Error ? err : new Error(String(msg)));
                     return;
@@ -498,6 +518,25 @@ class LavalinkEngine extends BaseEngine {
 
         let track = mappedTrack || null;
         if (mappedTrack) mirrored = true;
+
+        // The node's youtube-source is login-blocked (proven by an earlier
+        // "This video requires login"): skip the resolve that is guaranteed to
+        // throw and go straight to yt-dlp. Saves the TrackException + reload
+        // round-trip on every single song.
+        if (!track && this._isDirectPrimaryRow(trackRow)) {
+            try {
+                await this._tryDirectFallback(this._fallbackGen, { verify: false });
+                if (this._directFallbackRecovered) {
+                    this._directFallbackTried = true;
+                    if (typeof volume === "number" && typeof player.setVolume === "function") {
+                        try { await player.setVolume(volume); } catch { /* best effort */ }
+                    }
+                    return;
+                }
+            } catch (e) {
+                console.warn(`[lavalink] direct-primary gagal: ${e.message} — resolve normal`);
+            }
+        }
 
         if (!track) {
             if (trackRow.file_path) {
@@ -693,6 +732,29 @@ class LavalinkEngine extends BaseEngine {
         return this._directFallbackRecovered === true;
     }
 
+    /** Node identity, used to key per-node capability flags. */
+    _nodeKey() {
+        const n = this._getPlayer()?.node;
+        return n?.restURL || n?.name || n?.sessionId || "node";
+    }
+
+    /** True when this node's youtube-source is known to be login-blocked. */
+    _isDirectPrimaryRow(trackRow) {
+        if (!this._isYoutubeBlockedNode()) return false;
+        if (trackRow?.file_path) return false;
+        return this._isYoutubeRow(trackRow);
+    }
+
+    _isYoutubeBlockedNode() {
+        return LavalinkEngine.YOUTUBE_BLOCKED_NODES.has(this._nodeKey());
+    }
+
+    _isYoutubeRow(trackRow) {
+        const src = String(trackRow?.source_name || trackRow?.info?.sourceName || "").toLowerCase();
+        const uri = String(trackRow?.uri || "");
+        return src === "youtube" || /youtube\.com|youtu\.be/i.test(uri);
+    }
+
     /**
      * One-shot: true the first time it is asked after a successful retry, so
      * the stall watchdog can restart its window exactly once. Repeat calls must
@@ -733,7 +795,7 @@ class LavalinkEngine extends BaseEngine {
      * SoundCloud source cannot parse SoundCloud's HLS formats, but a direct
      * media URL (http source) streams fine — verified position advances.
      */
-    async _tryDirectFallback(gen) {
+    async _tryDirectFallback(gen, { verify = true } = {}) {
         const row = this._currentRow;
         const player = this._getPlayer();
         if (!row || !player?.node?.rest?.updatePlayer) return;
@@ -817,7 +879,7 @@ class LavalinkEngine extends BaseEngine {
         // Verify the node really switched: a stale voice session answers OK and
         // sends no frames, and the watchdog needs to know recovery "succeeded"
         // only when position actually moves.
-        if (!wasPaused) {
+        if (!wasPaused && verify) {
             // The http fallback stream needs an extra second or two to ship its
             // first frames on a busy node — the 7 s native verify produced a
             // false "belum bergerak" warning on songs that then played fine
